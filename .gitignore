@@ -1,0 +1,18 @@
+# Godot editor cache, imported files and export credentials
+.godot/
+/android/
+
+# Builds
+build/
+*.apk
+*.aab
+*.idsig
+
+# Signing keys
+*.keystore
+*.jks
+
+# OS clutter
+.DS_Store
+Thumbs.db
+desktop.ini
