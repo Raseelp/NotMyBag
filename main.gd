@@ -24,7 +24,7 @@ const MAX_MULT := 8
 const COMBO_STEP := 5           # right answers per extra multiplier
 const RULE_TIME := 1.9
 const OOPS_TIME := 1.5
-const PLAY_DELAY := 0.4           # so a double tap on QUIT does not start a run
+const PLAY_DELAY := 0.4         # the title ignores taps this long after a card opens or closes
 const RETRY_DELAY := 0.6
 const SWIPE_DIST := 55.0
 const RESUME_TIME := 1.8        # 3-2-1 after a pause
@@ -129,8 +129,10 @@ var music: AudioStreamPlayer
 var players := {}
 
 var world := preload("res://leaderboard.gd").new()
+var updater := preload("res://updater.gd").new()
 var board_open := false
 var about_open := false
+var update_open := false
 var show_rank := false          # the result card has a line for the weekly rank
 
 
@@ -142,6 +144,10 @@ func _ready() -> void:
 	world.pending_changed.connect(_save)
 	if Engine.has_singleton(world.PLUGIN):
 		world.start(Engine.get_singleton(world.PLUGIN))
+	add_child(updater)
+	var play := preload("res://play_update.gd").new()
+	if play.connect_to_play():
+		updater.start(play, SITE)
 	_setup_audio()
 	_reset_run()
 	state = State.TITLE
@@ -166,6 +172,7 @@ func _notification(what: int) -> void:
 	elif what == NOTIFICATION_APPLICATION_RESUMED and music:
 		music.stream_paused = not music_on
 		world.on_resume()
+		updater.on_resume()
 
 
 # ---------- sound ----------
@@ -267,23 +274,31 @@ func _unhandled_input(event: InputEvent) -> void:
 				else:
 					_tap_menu()
 			KEY_ESCAPE, KEY_P:
-				if _in_run() or board_open or about_open:
+				if _in_run() or board_open or about_open or update_open:
 					_back()
 
 
 func _press(finger: int, at: Vector2) -> void:
+	if state == State.TITLE and t < PLAY_DELAY:
+		return      # the second half of a double tap, meant for what was there before
 	if board_open:
 		_tap_world(at)
 	elif about_open:
 		_tap_about(at)
+	elif update_open:
+		_tap_update(at)
 	elif paused:
 		_tap_pause_menu(at)
 	elif state == State.TITLE and _about_button().grow(8.0).has_point(at):
 		_sound("tap")
 		about_open = true
+		t = 0.0
+	elif state == State.TITLE and _update_shown() and _update_button().grow(8.0).has_point(at):
+		_tap_update_button()
 	elif state == State.TITLE and world.enabled() and _best_chip(1).grow(8.0).has_point(at):
 		_sound("tap")
 		board_open = true
+		t = 0.0
 		world.open()
 	elif _in_run() and _pause_button().grow(10.0).has_point(at):
 		_sound("tap")
@@ -356,15 +371,17 @@ func _tap_about(at: Vector2) -> void:
 	if _about_row(2).has_point(at) or not _about_card().has_point(at):
 		_sound("tap")
 		about_open = false
+		t = 0.0
 
 
 func _close_world() -> void:
 	board_open = false
+	t = 0.0
 	world.close()
 
 
 func _tap_menu() -> bool:
-	if board_open or about_open:
+	if board_open or about_open or update_open:
 		return true
 	if (state == State.TITLE and t >= PLAY_DELAY) or (state == State.DEAD and t >= RETRY_DELAY):
 		_sound("tap")
@@ -412,6 +429,31 @@ func _tap_pause_menu(at: Vector2) -> void:
 		_quit_run()
 
 
+func _tap_update_button() -> void:
+	if updater.step == updater.Step.FOUND:
+		_sound("tap")
+		update_open = true
+		t = 0.0
+		updater.load_notes()        # in case there was no internet the first time
+	elif updater.step == updater.Step.READY:
+		_sound("tap")
+		_save()
+		updater.install()
+
+
+func _tap_update(at: Vector2) -> void:
+	if _update_row(0).has_point(at):
+		_sound("tap")
+		update_open = false
+		t = 0.0
+		world.other_window()
+		updater.accept()
+	elif _update_row(1).has_point(at) or not _update_card().has_point(at):
+		_sound("tap")
+		update_open = false
+		t = 0.0
+
+
 func _tap_result(at: Vector2) -> void:
 	if t < RETRY_DELAY:
 		return
@@ -428,6 +470,8 @@ func _back() -> void:
 		_close_world()
 	elif about_open:
 		about_open = false
+	elif update_open:
+		update_open = false
 	elif state == State.TITLE:
 		get_tree().quit()
 	elif state == State.DEAD:
@@ -878,6 +922,8 @@ func _process(delta: float) -> void:
 	else:
 		_tick(minf(delta, 0.05))
 	world.tick(minf(delta, 0.1))
+	if state == State.TITLE and intro >= INTRO_END:
+		updater.tick(minf(delta, 0.1))
 	_update_music(delta)
 	queue_redraw()
 
@@ -1032,6 +1078,41 @@ func _result_row(i: int) -> Rect2:      # 0 = play again, 1 = quit
 
 func _about_button() -> Rect2:
 	return Rect2(M, 32, 72, 72)
+
+
+func _update_shown() -> bool:
+	return updater.step != updater.Step.NONE
+
+
+func _update_button() -> Rect2:         # between the about button and the switches
+	return Rect2(M + 88.0, 32, W - M * 2.0 - 88.0 - 264.0, 72)
+
+
+func _update_card() -> Rect2:
+	var high := 440.0 + _update_lines().size() * 44.0
+	return Rect2(W * 0.5 - 272.0, (_vh() - high) * 0.5, 544, high)
+
+
+func _update_row(i: int) -> Rect2:      # 0 = update, 1 = later
+	var r := _update_card()
+	return Rect2(r.position.x + 32, r.end.y - 240 + i * 112, r.size.x - 64, 96)
+
+
+## What's new, cut into lines that fit the card: {text, first}.
+func _update_lines() -> Array:
+	var lines := []
+	for note: String in updater.shown_notes():
+		var line := ""
+		var first := true
+		for word in note.split(" ", false):
+			var longer := word if line == "" else line + " " + word
+			if line != "" and UI_FONT.get_string_size(longer, HORIZONTAL_ALIGNMENT_LEFT, -1, 30).x > 440.0:
+				lines.append({"text": line, "first": first})
+				first = false
+				longer = word
+			line = longer
+		lines.append({"text": line, "first": first})
+	return lines.slice(0, 8)
 
 
 func _about_card() -> Rect2:
@@ -1467,12 +1548,47 @@ func _draw_title() -> void:
 	var c := _button(_about_button(), Color.WHITE, false).get_center()
 	draw_circle(c - Vector2(0, 14), 5.0, OUT, true, -1.0, true)
 	draw_style_box(_box(OUT, 3, 0), Rect2(c.x - 4, c.y - 4, 8, 22))
+	if _update_shown():
+		_draw_update_button()
 	if board_open:
 		draw_rect(Rect2(-position, get_viewport_rect().size), Color(OUT, 0.55))
 		_draw_world()
+	elif update_open:
+		draw_rect(Rect2(-position, get_viewport_rect().size), Color(OUT, 0.55))
+		_draw_update()
 	elif about_open:
 		draw_rect(Rect2(-position, get_viewport_rect().size), Color(OUT, 0.55))
 		_draw_about()
+
+
+func _draw_update_button() -> void:
+	var text := "UPDATE AVAILABLE"
+	match updater.step:
+		updater.Step.WINDOW:
+			text = "UPDATING..."
+		updater.Step.DOWNLOADING:
+			text = "UPDATING %d%%" % int(updater.progress * 100.0) if updater.progress > 0.0 else "UPDATING..."
+		updater.Step.READY:
+			text = "RESTART TO UPDATE"
+		updater.Step.INSTALLING:
+			text = "RESTARTING..."
+	var on: bool = updater.step in [updater.Step.FOUND, updater.Step.READY]
+	var face := _button(_update_button(), YELLOW if on else Color.WHITE, not on)
+	_label(text, face.grow_individual(-16, 0, -16, 0), 30, OUT, 0)
+
+
+func _draw_update() -> void:
+	var r := _update_card()
+	_draw_card(r, "FRESH OFF THE BELT!", Color("4B3C9E"))
+	_label("WHAT'S NEW", Rect2(r.position.x + 32, r.position.y + 124, r.size.x - 64, 40), 30, LILAC, 0)
+	var lines := _update_lines()
+	for i in lines.size():
+		var y := r.position.y + 176 + i * 44
+		if lines[i].first:
+			draw_circle(Vector2(r.position.x + 44, y + 22), 6.0, Color("4B3C9E"), true, -1.0, true)
+		_label(lines[i].text, Rect2(r.position.x + 64, y, 440, 44), 30, OUT, 0, HORIZONTAL_ALIGNMENT_LEFT)
+	_label("UPDATE", _button(_update_row(0), YELLOW, false), 48, OUT, 0)
+	_label("LATER", _button(_update_row(1), Color.WHITE, false), 48, OUT, 0)
 
 
 func _draw_about() -> void:

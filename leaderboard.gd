@@ -239,6 +239,11 @@ func _drop_old(best: int) -> void:
 		pending_changed.emit()
 
 
+## Another window is about to cover the game: coming back from it is not coming from the picker.
+func other_window() -> void:
+	_resumed = true
+
+
 func on_pause() -> void:
 	_left = _now.call()
 
