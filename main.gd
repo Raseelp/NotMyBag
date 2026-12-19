@@ -27,6 +27,11 @@ const OOPS_TIME := 1.5
 const RETRY_DELAY := 0.6
 const SWIPE_DIST := 55.0
 const RESUME_TIME := 1.8        # 3-2-1 after a pause
+# The opening, in seconds: still picture, loading belt, the slash grows, the halves slide apart.
+const INTRO_HOLD := 0.25
+const INTRO_SPLIT := 1.75
+const INTRO_OPEN := 1.9
+const INTRO_END := 2.5
 
 enum State { TITLE, PLAY, RULE, OOPS, DEAD }
 # What a card looks for. The first SIGNS are drawn on bags; the rest are about the whole bag.
@@ -45,6 +50,8 @@ const COL_NAMES := ["RED", "BLUE"]
 const CARD_NAMES := ["STAR", "HEART", "SLEEPING", "UPSIDE DOWN", "MOON", "LIGHTNING", "SUNGLASSES", "PARTY HAT", "PLAIN BAG", "2 OR MORE SIGNS", "SAME COLOUR AS LAST"]
 const SIDE_COLS := {-1: Color("FF7A1A"), 1: Color("2FB86A")}    # not the bag colours, on purpose
 const UI_FONT := preload("res://fonts/LilitaOne-Regular.ttf")  # SIL Open Font License, see fonts/OFL.txt
+const LAUNCH_PIC := preload("res://icons/launch_screen.png")   # the same picture Android shows at launch
+const LAUNCH_COL := Color("6A55C8")     # same as the launch screen in both export presets and boot_splash/bg_color
 const MUSIC_DB := -11.0
 const SITE := "https://raseelp.github.io/NotMyBag/"      # the docs folder of the repo
 # Made by tools/make_audio.py. The number is the volume in dB.
@@ -65,6 +72,9 @@ var save_path := "user://save.cfg"
 var state := State.TITLE
 var rng := RandomNumberGenerator.new()
 var clock := 0.0
+var intro := 0.0                # time since the game opened, stops at INTRO_END
+var intro_skip := false         # tapped: the rest of the loading part runs fast
+var intro_signs: Array = []     # shapes on the wall behind the opening
 var t := 0.0                    # time in the current state
 var belt := 0.0
 
@@ -135,6 +145,8 @@ func _ready() -> void:
 	_reset_run()
 	state = State.TITLE
 	_find_cutout()
+	if DisplayServer.accessibility_should_reduce_animation() == 1:
+		intro = INTRO_END
 
 
 func _notification(what: int) -> void:
@@ -221,6 +233,10 @@ func _tap_switch(at: Vector2) -> bool:
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouse and event.device == InputEvent.DEVICE_ID_EMULATION:
 		return      # copies of the first finger only; real touches are handled below
+	if intro < INTRO_END:
+		if event.is_pressed():
+			intro_skip = true
+		return
 	if event is InputEventScreenTouch:
 		if event.canceled:
 			_end_press()
@@ -835,6 +851,9 @@ func _finish() -> void:
 # ---------- update ----------
 
 func _process(delta: float) -> void:
+	if intro < INTRO_END:
+		var fast := 4.0 if intro_skip and intro < INTRO_SPLIT else 1.0
+		intro = minf(intro + minf(delta, 0.034) * fast, INTRO_END)
 	if paused:
 		_update_pause(minf(delta, 0.05))
 	else:
@@ -1028,7 +1047,9 @@ func _draw() -> void:
 	_draw_airport(view)
 	match state:
 		State.TITLE:
-			_draw_title()
+			_draw_title()       # also under the opening, so its letters are ready when it shows
+			if intro < INTRO_END:
+				_draw_intro(view)
 			return
 		State.DEAD:
 			_draw_board()
@@ -1268,6 +1289,130 @@ func _draw_banner(small: String, big: String, col: Color) -> void:
 	if k > 0.9:
 		_label(small, Rect2(0, 490, W, 34), 28, YELLOW, 0)
 		_label(big, Rect2(M, 526, W - M * 2.0, 64), 48, Color.WHITE, 0)
+
+
+# ---------- opening ----------
+
+## Starts as a copy of Android's launch screen, so the change from one to the other can't be seen.
+func _draw_intro(view: Vector2) -> void:
+	var c := view * 0.5 - position
+	var size := 504.0
+	if OS.has_feature("mobile"):        # Android draws the picture 288 dp wide
+		size = 288.0 * DisplayServer.screen_get_dpi() / 160.0 * view.x / maxf(DisplayServer.window_get_size().x, 1.0)
+	var u := size / 768.0
+	var open := smoothstep(INTRO_OPEN, INTRO_END, intro)
+	var gap := open * (view.x * 0.5 + view.y * 0.04 + 60.0)
+	var dir := Vector2(-0.0733, 1.0)    # along the white slash, per pixel down
+	var reach := lerpf(219.0 * u, view.y * 0.5 + 60.0, smoothstep(INTRO_SPLIT, INTRO_OPEN, intro))
+	var far := view.y * 0.5 + 60.0
+	for side in [-1.0, 1.0]:
+		var at := c + Vector2(side * gap, 0)
+		_draw_intro_wall(at, side, dir, far, view.x * 0.5 + 120.0)
+		if intro >= INTRO_SPLIT:
+			# Half of the picture, cut along the slash.
+			var half := size * 0.5
+			var pts := PackedVector2Array([-dir * half, dir * half, Vector2(side * half, half), Vector2(side * half, -half)])
+			var uvs := PackedVector2Array()
+			for i in 4:
+				uvs.append(pts[i] / size + Vector2(0.5, 0.5))
+				pts[i] += at
+			draw_colored_polygon(pts, Color.WHITE, uvs, LAUNCH_PIC)
+			for w in [[43.0, OUT], [20.0, Color.WHITE]]:
+				draw_line(at - dir * reach, at + dir * reach, w[1], w[0] * u, true)
+				for end in [-1.0, 1.0]:
+					draw_circle(at + dir * reach * end, w[0] * u * 0.5, w[1], true, -1.0, true)
+	if intro < INTRO_SPLIT:
+		_draw_loading(c, size)
+
+
+## One half of the purple wall with the game's signs drifting over it, cut along the slash.
+func _draw_intro_wall(at: Vector2, side: float, dir: Vector2, far: float, wide: float) -> void:
+	var wall := PackedVector2Array([-dir * far, dir * far, Vector2(side * wide, far), Vector2(side * wide, -far)])
+	draw_set_transform(at)
+	draw_colored_polygon(wall, LAUNCH_COL)
+	var show := smoothstep(INTRO_HOLD, INTRO_HOLD + 0.4, intro)
+	if show <= 0.0:
+		draw_set_transform(Vector2.ZERO)
+		return
+	if intro_signs.is_empty():
+		intro_signs = _make_intro_signs()
+	var ink := Color(Color("7C68DA"), show)
+	var drift := Vector2(-24.0, -24.0) * intro
+	for y in range(-ceili(far / 138.0), ceili(far / 138.0) + 2):
+		for x in range(-ceili(wide / 150.0) - 1, ceili(wide / 150.0) + 2):
+			var pos := Vector2(x * 150.0 + (75.0 if posmod(y, 2) else 0.0), y * 138.0) + drift
+			var inside := side * (pos.x - dir.x * pos.y)      # distance from the cut
+			if inside < -50.0 or absf(pos.x) > wide:
+				continue
+			var turn := Transform2D(sin((x + y * 6) * 1.7) * 0.4, pos)
+			for shape in intro_signs[posmod(x + y * 3, intro_signs.size())]:
+				var pts: PackedVector2Array = turn * shape
+				if inside > 50.0:
+					draw_colored_polygon(pts, ink)
+					continue
+				for part in Geometry2D.intersect_polygons(pts, wall):
+					if not Geometry2D.triangulate_polygon(part).is_empty():
+						draw_colored_polygon(part, ink)
+	for i in 6:                 # soft light behind the bag
+		var glow := PackedVector2Array()
+		for j in 25:
+			glow.append(dir.normalized().rotated(-side * PI * j / 24.0) * (390.0 - i * 45.0))
+		draw_colored_polygon(glow, Color(1, 1, 1, 0.035 * show))
+	draw_set_transform(Vector2.ZERO)
+
+
+## Star, heart, moon, lightning and bag as plain shapes, each a list of outlines.
+func _make_intro_signs() -> Array:
+	var r := 42.0
+	var star := PackedVector2Array()
+	for k in 10:
+		star.append(Vector2.from_angle(-PI * 0.5 + PI * k / 5.0) * (r if k % 2 == 0 else r * 0.46))
+	var heart := PackedVector2Array()
+	for k in 28:
+		var a := TAU * k / 28.0
+		heart.append(Vector2(16.0 * pow(sin(a), 3.0), -(13.0 * cos(a) - 5.0 * cos(2.0 * a) - 2.0 * cos(3.0 * a) - cos(4.0 * a))) * r / 17.0)
+	var moon := PackedVector2Array()
+	for k in 17:
+		moon.append(Vector2.from_angle(PI * 0.35 + PI * 1.3 * k / 16.0) * r * 0.9)
+	for k in 11:
+		moon.append(Vector2(r * 0.42, 0) + Vector2.from_angle(-PI * 0.52 - PI * 0.96 * k / 10.0) * r * 0.72)
+	var bolt := PackedVector2Array([Vector2(0.25, -1), Vector2(-0.6, 0.15), Vector2(-0.05, 0.15), Vector2(-0.25, 1), Vector2(0.6, -0.2), Vector2(0.05, -0.2)])
+	for k in bolt.size():
+		bolt[k] *= r
+	var body := PackedVector2Array()
+	for k in 4:                 # rounded corners
+		var corner := Vector2(24 if k in [0, 3] else -24, 22 if k < 2 else -7)
+		for j in 5:
+			body.append(corner + Vector2.from_angle(PI * 0.5 * (k + j / 4.0)) * 12.0)
+	var handle := PackedVector2Array([Vector2(-19, -19), Vector2(-19, -40), Vector2(19, -40), Vector2(19, -19), Vector2(11, -19), Vector2(11, -32), Vector2(-11, -32), Vector2(-11, -19)])
+	return [[star], [heart], [moon], [bolt], [body, handle]]
+
+
+## The bag hops left, right, left, right while a small one rides the belt.
+func _draw_loading(c: Vector2, size: float) -> void:
+	var k := clampf((intro - INTRO_HOLD) / (INTRO_SPLIT - INTRO_HOLD), 0.0, 1.0)
+	var show := smoothstep(0.0, 0.14, k) * (1.0 - smoothstep(0.88, 1.0, k))
+	var foot := c + Vector2(0, size * 0.281)        # where the wheels stand
+	# Four hops. Squares of sines: no speed at the start and the end, so nothing jerks.
+	var air := pow(sin(k * PI * 4.0), 2.0)
+	var squash := pow(sin(k * PI * 8.0), 2.0) * 0.025 * (1.0 if fposmod(k * 4.0, 1.0) < 0.5 else -1.0)
+	var lean := sin(k * PI * 4.0) * air * -0.10
+	draw_colored_polygon(_ell(foot + Vector2(0, 6), size * 0.25 * (1.0 - air * 0.25), size * 0.028), Color(OUT, 0.22 * show))
+	draw_set_transform(foot - Vector2(0, air * size * 0.085), lean, Vector2(1.0 - squash, 1.0 + squash))
+	draw_texture_rect(LAUNCH_PIC, Rect2(-size * 0.5, -size * 0.781, size, size), false)
+	# The belt: scaled as one piece, so the text keeps one font size.
+	var wide := 400.0
+	var ride := smoothstep(0.08, 0.86, k)
+	draw_set_transform(foot + Vector2(0, 130.0 + 30.0 * (1.0 - show)), 0.0, Vector2.ONE * maxf(show, 0.001))
+	draw_style_box(_box(Color("5D5890"), 22, 7), Rect2(-wide * 0.5, -22, wide, 44))
+	for i in 10:
+		var x := -wide * 0.5 + 22.0 + fposmod(i * 38.0 + ride * 190.0, 380.0) * (wide - 44.0) / 380.0
+		draw_line(Vector2(x, -13), Vector2(x, 13), Color(OUT, 0.35), 5.0)
+	var fill := 30.0 + ride * (wide - 44.0)
+	draw_style_box(_box(YELLOW, 15, 0), Rect2(-wide * 0.5 + 7.0, -15, fill, 30))
+	_mini_bag(Vector2(-wide * 0.5 + 7.0 + fill - 15.0, -32.0), BAG_COLS[0], false, 1.5)
+	_label("SORTING BAGS", Rect2(-200, 40, 400, 50), 36, Color.WHITE, 12)
+	draw_set_transform(Vector2.ZERO)
 
 
 # ---------- title and result ----------

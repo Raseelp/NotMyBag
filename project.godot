@@ -14,7 +14,7 @@ config/name="Not My Bag"
 run/main_scene="res://main.tscn"
 config/quit_on_go_back=false
 config/features=PackedStringArray("4.7", "GL Compatibility")
-boot_splash/bg_color=Color(0.345, 0.769, 1, 1)
+boot_splash/bg_color=Color(0.4156863, 0.3333333, 0.7843137, 1)
 boot_splash/show_image=false
 config/icon="res://icon.svg"
 
