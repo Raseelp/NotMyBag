@@ -23,6 +23,12 @@ const LIMITS := {"auth": 12.0, "signin": 180.0, "submit": 15.0, "mine": 15.0, "n
 const FRESH := 20.0             # seconds before opening the board loads it again
 const RETRY := 30.0             # first wait before sending a score again; doubles up to RETRY_MAX
 const RETRY_MAX := 600.0
+const RANK_WAITS := [3.0, 6.0, 12.0]      # Google can be slow with a rank: ask again after these
+const SYNC_TIME := 1.5          # the sync button rests at least this long
+const WATCH := 90.0             # Google can finish signing in late: keep checking this long
+const WATCH_GAP := 2.0
+const PICKER_OPENS := 10.0      # Google's account picker comes up this soon after the start
+const GIVES_UP := 5.0           # Google's sign-in fails if its servers need longer than this
 const LATE := 60.0              # how long an answer that missed its time limit may still turn up
 
 var plugin: Object = null
@@ -48,6 +54,17 @@ var _me_week := -1
 var _expect := 0                # my weekly score should be at least this
 var _expect_week := 0
 var _again := 0                 # times my score was asked again because Google was behind
+var _rank_tries := 0            # how often a missing rank was asked again
+var _rank_t := 0.0
+var _sync_t := 0.0
+var _watch := 0.0               # seconds left to check for a late sign-in
+var _watch_t := 0.0
+var _started := 0.0             # these three in seconds since the app started
+var _left := -1.0
+var _now := func() -> float: return Time.get_ticks_msec() / 1000.0
+var _resumed := false           # only the first return to the game can come from the picker
+var _second_try := false
+var _quiet := false             # this check was not asked for by the player
 var _load_after_auth := false
 var _rows_week := -1
 var _retry_t := 0.0
@@ -59,6 +76,7 @@ func start(with: Object, id: String = BOARD_ID) -> void:
 	if with == null or id == "":
 		return
 	plugin = with
+	_started = _now.call()
 	plugin.connect("userAuthenticated", _on_auth)
 	plugin.connect("scoreSubmitted", _on_submitted)
 	plugin.connect("scoreLoaded", _on_mine)
@@ -66,7 +84,7 @@ func start(with: Object, id: String = BOARD_ID) -> void:
 	plugin.connect("topScoresLoaded", _on_top)
 	plugin.connect("imageStored", _on_image)
 	plugin.call("initialize")
-	_add("auth")                # only asks; never opens a sign-in window by itself
+	_ask_auth()                 # only asks; never opens a sign-in window by itself
 
 
 func enabled() -> bool:
@@ -94,6 +112,26 @@ func view() -> View:
 ## Is my own place on this board still being looked up?
 func looking() -> bool:
 	return busy(["mine" + ENDS[tab], "near" + ENDS[tab], "top" + ENDS[tab]])
+
+
+## I have a score on this board, but Google didn't say which place it has.
+func _rankless(i: int) -> bool:
+	return not boards[i].me.is_empty() and boards[i].me.rank < 1
+
+
+## Is my rank on the board on screen still on its way?
+func rank_coming() -> bool:
+	return looking() or _rank_tries < RANK_WAITS.size()
+
+
+## A missing rank alone proves nothing: Google may be late. Only a player it still doesn't list on
+## either board after asking again is private.
+func hidden(i: int) -> bool:
+	return _rankless(i) and boards[i].me.has("checked") and _rankless(1 - i) and _rank_tries >= RANK_WAITS.size()
+
+
+func syncing() -> bool:
+	return _sync_t > 0.0 or busy(LIMITS.keys())
 
 
 ## Scores of last week are worth nothing on this week's board.
@@ -124,7 +162,7 @@ func open() -> void:
 	else:
 		signed_out = false
 		_load_after_auth = true
-		_add("auth")
+		_ask_auth()
 
 
 func show_tab(i: int) -> void:
@@ -144,6 +182,24 @@ func close() -> void:
 	opened = false
 
 
+## The sync button: both boards again, however fresh they are.
+func sync() -> void:
+	if not enabled() or syncing():
+		return
+	_sync_t = SYNC_TIME
+	if not signed_in:
+		open()
+		return
+	_ask_rank_again()
+	_load(tab)
+	_load(1 - tab)
+
+
+func _ask_rank_again() -> void:
+	_rank_tries = 0
+	_rank_t = RANK_WAITS[0]
+
+
 func retry() -> void:
 	cur().view = View.LOADING
 	open()
@@ -152,6 +208,7 @@ func retry() -> void:
 func sign_in() -> void:
 	if enabled() and not busy(["signin"]):
 		note = ""
+		_second_try = false
 		_load_after_auth = true
 		_jobs.erase("auth")
 		_add("signin")
@@ -182,19 +239,38 @@ func _drop_old(best: int) -> void:
 		pending_changed.emit()
 
 
+func on_pause() -> void:
+	_left = _now.call()
+
+
+## Google's sign-in at the start often fails after the player picked an account, because its servers
+## answer too slowly. Signing in again then works at once, without the picker. A quick return means
+## the player cancelled: leave them alone.
+func _picker_failed() -> bool:
+	var left := _left if _left >= 0.0 else _started
+	return left - _started < PICKER_OPENS and _now.call() - left >= GIVES_UP
+
+
 ## The app is in front again: the player may have signed in, or have internet again.
 func on_resume() -> void:
 	if not enabled():
 		return
 	if not signed_in:
-		_load_after_auth = _load_after_auth or opened
-		_add("auth")
+		_second_try = not _resumed and _picker_failed()
+		_ask_auth()
 	else:
 		if pending > 0:
 			_retry_t = 0.0
 			_retry_gap = RETRY
 			_add("submit")
-		_load(1)
+		for b in boards:
+			b.age = INF         # the player may have changed accounts
+		if opened:
+			_load(tab)
+			_load(1 - tab)
+		else:
+			_load(1)
+	_resumed = true
 
 
 ## One line for the result screen.
@@ -209,7 +285,7 @@ func rank_line() -> String:
 	if me.is_empty() or _behind():
 		return "SCORE SENT!"
 	if me.rank < 1:
-		return "SCORE SENT! YOUR PROFILE IS PRIVATE"
+		return "SCORE SENT! YOUR PROFILE IS PRIVATE" if hidden(0) else "SCORE SENT!"
 	return "YOU'RE #%s THIS WEEK" % commas(me.rank)
 
 
@@ -217,7 +293,7 @@ func rank_line() -> String:
 func record_line() -> String:
 	if record > 0:
 		return commas(record)
-	if busy(["auth", "signin", "top_all"]):
+	if signing_in() or busy(["top_all"]):
 		return "..."
 	return "-" if signed_in else "SIGN IN"
 
@@ -240,6 +316,7 @@ static func commas(n: int) -> String:
 func tick(d: float) -> void:
 	if not enabled():
 		return
+	_sync_t = maxf(_sync_t - d, 0.0)
 	for b in boards:
 		b.age += d
 	for kind in _late.keys():
@@ -257,6 +334,13 @@ func tick(d: float) -> void:
 	if _jobs.size() > 0:
 		_begin(_jobs.pop_front())
 		return
+	if not signed_in and _watch > 0.0:
+		_watch -= d
+		_watch_t -= d
+		if _watch_t <= 0.0:
+			_watch_t = WATCH_GAP
+			_quiet = true
+			_add("auth")
 	if pending > 0 and signed_in:
 		_retry_t -= d
 		if _retry_t <= 0.0:
@@ -264,6 +348,28 @@ func tick(d: float) -> void:
 			_add("mine")
 	if opened and boards[0].view == View.READY and _rows_week != week():
 		_load(0)                # a new week began while looking at the board
+	if opened and signed_in and _rank_tries < RANK_WAITS.size() and (_rankless(0) or _rankless(1)):
+		_rank_t -= d
+		if _rank_t <= 0.0:
+			_rank_tries += 1
+			_rank_t = RANK_WAITS[mini(_rank_tries, RANK_WAITS.size() - 1)]
+			for i in [tab, 1 - tab]:
+				if _rankless(i):
+					_load(i)
+
+
+## Google says "no" while its own sign-in is still on the way, and doesn't tell when it is done.
+## Asking only reads what it knows, so the question can be repeated.
+func _ask_auth() -> void:
+	_watch = WATCH
+	_watch_t = WATCH_GAP
+	_quiet = false
+	_add("auth")
+
+
+## Is signing in under way? A quick check in the background doesn't count.
+func signing_in() -> bool:
+	return busy(["signin"]) or (busy(["auth"]) and (not _quiet or _job_t > 0.5))
 
 
 func _add(kind: String) -> void:
@@ -362,17 +468,27 @@ func _on_auth(ok: bool) -> void:
 	var kind := _job
 	if kind in ["auth", "signin"]:
 		_job = ""
+	elif signed_in and not ok:
+		_add("auth")            # an old answer: ask how things are now
+		return
 	_signed(ok, kind)
+	if _second_try and kind == "auth":
+		_second_try = false
+		if not ok:
+			_add("signin")
 
 
 func _signed(ok: bool, kind: String) -> void:
+	if ok and not signed_in:
+		_second_try = false
+		_ask_rank_again()
 	signed_in = ok
 	signed_out = not ok
 	if not ok:
 		boards = [_empty(), _empty()]
 		_expect = 0             # the next player may be someone else
 		_jobs = _jobs.filter(func(k): return k in ["auth", "signin"])
-		_load_after_auth = false
+		_load_after_auth = busy(["signin"])
 		if kind == "signin":
 			note = "SIGN-IN DIDN'T WORK. TRY AGAIN?"
 		return
@@ -380,7 +496,7 @@ func _signed(ok: bool, kind: String) -> void:
 	if pending > 0 and _retry_t <= 0.0:
 		_add("submit")
 		_add("mine")
-	if _load_after_auth:
+	if _load_after_auth or opened:
 		_load_after_auth = false
 		_load_old()
 	elif boards[1].view == View.LOADING:
@@ -403,6 +519,7 @@ func _on_submitted(ok: bool, _id: String) -> void:
 	_expect = maxi(sent, _expect if _expect_week == week() else 0)
 	_expect_week = week()
 	_again = 0
+	_ask_rank_again()
 	for b in boards:
 		b.age = INF
 	if pending <= sent:
@@ -426,7 +543,10 @@ func _on_mine(_id: String, json: String) -> void:
 	var data = _parse(json)
 	# Google answers "no score" and "failed" the same way: keep what we knew this week.
 	if data is Dictionary and data.get("rawScore") != null:
-		b.me = _entry(data)
+		var e := _entry(data)
+		if _other_player(e):
+			_forget_player()
+		b.me = e
 		if i == 0:
 			_me_week = week()
 	elif i == 0 and _me_week != week():
@@ -442,6 +562,22 @@ func _on_mine(_id: String, json: String) -> void:
 		_jobs.push_front("near" + ENDS[i])
 
 
+func _other_player(e: Dictionary) -> bool:
+	return e.id != "" and boards.any(func(b): return b.me.get("id", "") not in ["", e.id])
+
+
+## Another account is signed in now: nothing of the last one may stay on either board.
+func _forget_player() -> void:
+	for b in boards:
+		b.me = {}
+		b.age = INF
+		for row in b.rows:
+			row.me = false
+	_me_week = -1
+	_expect = 0
+	_ask_rank_again()
+
+
 ## Google can leave out the rank of a player who is listed, for example just after the profile was
 ## made public. Only a player missing from the scores around their own is really private.
 func _on_near(_id: String, json: String) -> void:
@@ -451,6 +587,8 @@ func _on_near(_id: String, json: String) -> void:
 	_job = ""
 	var data = _parse(json)
 	if data is Dictionary and data.get("scores") is Array:
+		if not boards[i].me.is_empty():
+			boards[i].me.checked = true
 		_find_rank(boards[i].me, data.scores.filter(func(s): return s is Dictionary and s.get("rawScore") != null).map(_entry))
 
 

@@ -24,6 +24,7 @@ const MAX_MULT := 8
 const COMBO_STEP := 5           # right answers per extra multiplier
 const RULE_TIME := 1.9
 const OOPS_TIME := 1.5
+const PLAY_DELAY := 0.4           # so a double tap on QUIT does not start a run
 const RETRY_DELAY := 0.6
 const SWIPE_DIST := 55.0
 const RESUME_TIME := 1.8        # 3-2-1 after a pause
@@ -161,6 +162,7 @@ func _notification(what: int) -> void:
 	# Android only: no music while the app is in the background.
 	if what == NOTIFICATION_APPLICATION_PAUSED and music:
 		music.stream_paused = true
+		world.on_pause()
 	elif what == NOTIFICATION_APPLICATION_RESUMED and music:
 		music.stream_paused = not music_on
 		world.on_resume()
@@ -286,6 +288,9 @@ func _press(finger: int, at: Vector2) -> void:
 	elif _in_run() and _pause_button().grow(10.0).has_point(at):
 		_sound("tap")
 		_pause()
+	elif state == State.DEAD:
+		if not _tap_switch(at):
+			_tap_result(at)
 	elif not _tap_switch(at) and not _tap_menu():
 		presses[finger] = at
 		drag = 0.0
@@ -326,11 +331,15 @@ func _tap_world(at: Vector2) -> void:
 				_sound("tap")
 				world.show_tab(i)
 			return
-	if _world_close().has_point(at) or not _world_card().has_point(at):
+	if _sync_shown() and _world_sync().has_point(at):
+		if not world.syncing():
+			_sound("tap")
+			world.sync()
+	elif _world_close().has_point(at) or not _world_card().has_point(at):
 		_sound("tap")
 		_close_world()
 	elif _world_action().has_point(at):
-		if world.view() == world.View.SIGNED_OUT and not world.busy(["auth", "signin"]):
+		if world.view() == world.View.SIGNED_OUT and not world.signing_in():
 			_sound("tap")
 			world.sign_in()
 		elif world.view() == world.View.FAILED:
@@ -357,7 +366,7 @@ func _close_world() -> void:
 func _tap_menu() -> bool:
 	if board_open or about_open:
 		return true
-	if state == State.TITLE or (state == State.DEAD and t >= RETRY_DELAY):
+	if (state == State.TITLE and t >= PLAY_DELAY) or (state == State.DEAD and t >= RETRY_DELAY):
 		_sound("tap")
 		_start_run()
 		return true
@@ -401,6 +410,16 @@ func _tap_pause_menu(at: Vector2) -> void:
 	elif _pause_row(2).has_point(at):
 		_sound("tap")
 		_quit_run()
+
+
+func _tap_result(at: Vector2) -> void:
+	if t < RETRY_DELAY:
+		return
+	if _result_row(0).has_point(at):
+		_tap_menu()
+	elif _result_row(1).has_point(at):
+		_sound("tap")
+		_go(State.TITLE)
 
 
 ## Android back button, or Esc on a computer.
@@ -1003,7 +1022,12 @@ func _best_chip(i: int) -> Rect2:       # 0 = my best, 1 = the world's best, ope
 
 func _result_card() -> Rect2:
 	var more := 48.0 if show_rank else 0.0
-	return Rect2(W * 0.5 - 272.0, _vh() * 0.5 - 296.0 - more * 0.5, 544, 560 + more)
+	return Rect2(W * 0.5 - 272.0, _vh() * 0.5 - 352.0 - more * 0.5, 544, 672 + more)
+
+
+func _result_row(i: int) -> Rect2:      # 0 = play again, 1 = quit
+	var r := _result_card()
+	return Rect2(r.position.x + 32, r.end.y - 240 + i * 112, r.size.x - 64, 96)
 
 
 func _about_button() -> Rect2:
@@ -1031,7 +1055,18 @@ func _world_tab(i: int) -> Rect2:       # 0 = this week, 1 = all time
 
 func _world_close() -> Rect2:
 	var r := _world_card()
+	if _sync_shown():
+		return Rect2(r.get_center().x + 8.0, r.end.y - 120, 296, 88)
 	return Rect2(r.get_center().x - 168.0, r.end.y - 120, 336, 88)
+
+
+func _world_sync() -> Rect2:
+	var r := _world_card()
+	return Rect2(r.get_center().x - 304.0, r.end.y - 120, 296, 88)
+
+
+func _sync_shown() -> bool:
+	return world.view() != world.View.SIGNED_OUT
 
 
 func _world_action() -> Rect2:          # sign in or try again
@@ -1494,12 +1529,14 @@ func _draw_result() -> void:
 		_label(world.rank_line(), Rect2(r.position.x + 32, r.position.y + 334, r.size.x - 64, 40), 32, Color("4B3C9E"), 0)
 	var half := (r.size.x - 64.0 - 16.0) * 0.5
 	for i in 2:
-		var q := Rect2(r.position.x + 32 + i * (half + 16), r.end.y - 216, half, 64)
+		var q := Rect2(r.position.x + 32 + i * (half + 16), r.end.y - 328, half, 64)
 		draw_style_box(_box(Color("EFEAFF"), 16, 0), q)
 		var n: int = done if i == 0 else rule_count + 1
 		_label("%d %s%s" % [n, ["BAG", "RULE"][i], "" if n == 1 else "S"], q, 30, OUT, 0)
-	var b := _button(Rect2(r.position.x + 32, r.end.y - 128, r.size.x - 64, 96), YELLOW, false)
-	_label("PLAY AGAIN", b, 48, OUT if t >= RETRY_DELAY else Color(OUT, 0.35), 0)
+	for i in 2:
+		var row := _result_row(i)
+		row.position.y += (1.0 - k) * 80.0
+		_label(["PLAY AGAIN", "QUIT"][i], _button(row, YELLOW if i == 0 else Color.WHITE, false), 48, OUT if t >= RETRY_DELAY else Color(OUT, 0.35), 0)
 	_draw_switches()
 
 
@@ -1510,11 +1547,14 @@ func _draw_world() -> void:
 		draw_style_box(_box(Color("4B3C9E") if world.tab == i else Color("EFEAFF"), 20, 0), _world_tab(i))
 		_label(["THIS WEEK", "ALL TIME"][i], _world_tab(i), 32, Color.WHITE if world.tab == i else Color("4B3C9E"), 0)
 	_label("CLOSE", _button(_world_close(), YELLOW, false), 40, OUT, 0)
+	if _sync_shown():
+		var wait: bool = world.syncing()
+		_label("SYNCING" if wait else "SYNC", _button(_world_sync(), Color.WHITE, wait), 40, Color(OUT, 0.5) if wait else OUT, 0)
 	match world.view():
 		world.View.LOADING:
 			_draw_world_text("LOADING" + ".".repeat(1 + int(clock * 2.0) % 3), "")
 		world.View.SIGNED_OUT:
-			if world.busy(["auth", "signin"]):
+			if world.signing_in():
 				_draw_world_text("SIGNING IN" + ".".repeat(1 + int(clock * 2.0) % 3), "")
 			else:
 				_draw_world_text("COMPETE WITH THE WORLD", world.note if world.note != "" else "SIGN IN WITH GOOGLE PLAY GAMES")
@@ -1535,10 +1575,10 @@ func _draw_world_me(r: Rect2) -> void:
 	var text := ""
 	if world.pending > 0:
 		text = "SENDING YOUR SCORE..." if world.busy(["submit"]) else "YOUR SCORE WILL BE SENT LATER"
-	elif not world.cur().me.is_empty() and world.cur().me.rank < 1 and world.looking():
+	elif not world.cur().me.is_empty() and world.cur().me.rank < 1 and world.rank_coming():
 		text = "CHECKING YOUR RANK..."
 	elif not world.cur().me.is_empty() and world.cur().me.rank < 1:
-		text = "YOUR PROFILE IS PRIVATE, SO YOU'RE NOT LISTED"
+		text = "YOUR PROFILE IS PRIVATE, SO YOU'RE NOT LISTED" if world.hidden(world.tab) else "GOOGLE HASN'T RANKED YOU YET. SYNC AGAIN SOON"
 	elif world.cur().me.is_empty():
 		text = "PLAY A RUN TO GET ON THE BOARD"
 	elif not world.in_top():
