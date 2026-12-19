@@ -46,6 +46,7 @@ const CARD_NAMES := ["STAR", "HEART", "SLEEPING", "UPSIDE DOWN", "MOON", "LIGHTN
 const SIDE_COLS := {-1: Color("FF7A1A"), 1: Color("2FB86A")}    # not the bag colours, on purpose
 const UI_FONT := preload("res://fonts/LilitaOne-Regular.ttf")  # SIL Open Font License, see fonts/OFL.txt
 const MUSIC_DB := -11.0
+const SITE := "https://raseelp.github.io/NotMyBag/"      # the docs folder of the repo
 # Made by tools/make_audio.py. The number is the volume in dB.
 const SOUNDS := {
 	"right": [preload("res://audio/right.wav"), -5.0],
@@ -60,7 +61,6 @@ const SOUNDS := {
 }
 
 var save_path := "user://save.cfg"
-var log_path := "user://runs.csv"   # one line per run, kept on this device for the fun test
 
 var state := State.TITLE
 var rng := RandomNumberGenerator.new()
@@ -93,14 +93,12 @@ var shown_score := 0.0
 var combo := 0
 var lives := LIVES
 var done := 0                   # bags dealt with
-var run_time := 0.0
 var best := 0
 var new_best := false
 var runs := 0
 var oops_title := ""
 var oops_text := ""
 var oops_rule := -1             # index of the card to highlight, -1 = colour card
-var mistakes: Array = []
 
 var presses := {}               # finger index (-1 = mouse) -> where it went down
 var top_inset := 0.0            # height of a camera cutout, in design pixels
@@ -121,6 +119,7 @@ var players := {}
 
 var world := preload("res://leaderboard.gd").new()
 var board_open := false
+var about_open := false
 var show_rank := false          # the result card has a line for the weekly rank
 
 
@@ -250,15 +249,20 @@ func _unhandled_input(event: InputEvent) -> void:
 				else:
 					_tap_menu()
 			KEY_ESCAPE, KEY_P:
-				if _in_run() or board_open:
+				if _in_run() or board_open or about_open:
 					_back()
 
 
 func _press(finger: int, at: Vector2) -> void:
 	if board_open:
 		_tap_world(at)
+	elif about_open:
+		_tap_about(at)
 	elif paused:
 		_tap_pause_menu(at)
+	elif state == State.TITLE and _about_button().grow(8.0).has_point(at):
+		_sound("tap")
+		about_open = true
 	elif state == State.TITLE and world.enabled() and _best_chip(1).grow(8.0).has_point(at):
 		_sound("tap")
 		board_open = true
@@ -318,13 +322,24 @@ func _tap_world(at: Vector2) -> void:
 			world.retry()
 
 
+func _tap_about(at: Vector2) -> void:
+	for i in 2:
+		if _about_row(i).has_point(at):
+			_sound("tap")
+			OS.shell_open(SITE + ["privacy-policy.html", "licenses.txt"][i])
+			return
+	if _about_row(2).has_point(at) or not _about_card().has_point(at):
+		_sound("tap")
+		about_open = false
+
+
 func _close_world() -> void:
 	board_open = false
 	world.close()
 
 
 func _tap_menu() -> bool:
-	if board_open:
+	if board_open or about_open:
 		return true
 	if state == State.TITLE or (state == State.DEAD and t >= RETRY_DELAY):
 		_sound("tap")
@@ -376,6 +391,8 @@ func _tap_pause_menu(at: Vector2) -> void:
 func _back() -> void:
 	if board_open:
 		_close_world()
+	elif about_open:
+		about_open = false
 	elif state == State.TITLE:
 		get_tree().quit()
 	elif state == State.DEAD:
@@ -418,7 +435,6 @@ func _reset_run() -> void:
 	idea = {}
 	gone.clear()
 	popups.clear()
-	mistakes.clear()
 	rule_count = 0
 	next_rule = FIRST_RULE
 	score = 0
@@ -426,7 +442,6 @@ func _reset_run() -> void:
 	combo = 0
 	lives = LIVES
 	done = 0
-	run_time = 0.0
 	new_best = false
 	slow = 0
 	easy = 0
@@ -605,8 +620,6 @@ func _answer(side: int) -> void:
 		return
 	combo = 0
 	lives -= 1
-	var decided := "colour" if d.rule < 0 else _card_text(rules[d.rule]).to_lower()
-	mistakes.append(decided + ("-slow" if side == 0 else ""))
 	oops_title = "TOO SLOW!" if side == 0 else "WRONG BAG!"
 	oops_text = _explain(cur, d)
 	oops_rule = d.rule
@@ -810,7 +823,6 @@ func _record_run() -> void:
 	best = maxi(best, score)
 	world.report(score, best)
 	_save()
-	_log_run()
 
 
 func _finish() -> void:
@@ -851,7 +863,6 @@ func _tick(d: float) -> void:
 		g.t += d
 	gone = gone.filter(func(g): return g.t < 0.4)
 	if state in [State.PLAY, State.RULE, State.OOPS]:
-		run_time += d
 		_invent()
 	match state:
 		State.PLAY:
@@ -901,17 +912,6 @@ func _save() -> void:
 	cfg.set_value("world", "pending", world.pending)
 	cfg.set_value("world", "week", world.pending_week)
 	cfg.save(save_path)
-
-
-func _log_run() -> void:
-	var fresh := not FileAccess.file_exists(log_path)
-	var f := FileAccess.open(log_path, FileAccess.WRITE if fresh else FileAccess.READ_WRITE)
-	if f == null:
-		return
-	f.seek_end()
-	if fresh:
-		f.store_line("when,score,bags,seconds,rules,mistakes")
-	f.store_line("%s,%d,%d,%.1f,%d,%s" % [Time.get_datetime_string_from_system(), score, done, run_time, rule_count, "|".join(mistakes)])
 
 
 # ---------- layout ----------
@@ -985,6 +985,19 @@ func _best_chip(i: int) -> Rect2:       # 0 = my best, 1 = the world's best, ope
 func _result_card() -> Rect2:
 	var more := 48.0 if show_rank else 0.0
 	return Rect2(W * 0.5 - 272.0, _vh() * 0.5 - 296.0 - more * 0.5, 544, 560 + more)
+
+
+func _about_button() -> Rect2:
+	return Rect2(M, 32, 72, 72)
+
+
+func _about_card() -> Rect2:
+	return Rect2(W * 0.5 - 272.0, _vh() * 0.5 - 392.0, 544, 784)
+
+
+func _about_row(i: int) -> Rect2:       # 0 = privacy policy, 1 = licences, 2 = close
+	var r := _about_card()
+	return Rect2(r.position.x + 32, r.position.y + 424 + i * 112, r.size.x - 64, 96)
 
 
 func _world_card() -> Rect2:
@@ -1271,9 +1284,27 @@ func _draw_title() -> void:
 	elif best > 0:
 		_label("BEST %s" % _commas(best), Rect2(0, h - 76, W, 44), 32, Color.WHITE, 12)
 	_draw_switches()
+	var c := _button(_about_button(), Color.WHITE, false).get_center()
+	draw_circle(c - Vector2(0, 14), 5.0, OUT, true, -1.0, true)
+	draw_style_box(_box(OUT, 3, 0), Rect2(c.x - 4, c.y - 4, 8, 22))
 	if board_open:
 		draw_rect(Rect2(-position, get_viewport_rect().size), Color(OUT, 0.55))
 		_draw_world()
+	elif about_open:
+		draw_rect(Rect2(-position, get_viewport_rect().size), Color(OUT, 0.55))
+		_draw_about()
+
+
+func _draw_about() -> void:
+	var r := _about_card()
+	_draw_card(r, "ABOUT", Color("4B3C9E"))
+	for i in 3:
+		var y := r.position.y + 136 + i * 88
+		_label(["MADE WITH GODOT ENGINE", "FONT: LILITA ONE", "PLAY GAMES ADD-ON"][i], Rect2(r.position.x + 32, y, r.size.x - 64, 40), 34, OUT, 0)
+		_label(["GODOTENGINE.ORG, MIT LICENCE", "JUAN MONTOREANO, SIL OPEN FONT LICENCE", "JACOB IBÁÑEZ SÁNCHEZ, MIT LICENCE"][i], Rect2(r.position.x + 32, y + 38, r.size.x - 64, 32), 24, LILAC, 0)
+	_label("PRIVACY POLICY", _button(_about_row(0), Color.WHITE, false), 40, OUT, 0)
+	_label("LICENCES", _button(_about_row(1), Color.WHITE, false), 40, OUT, 0)
+	_label("CLOSE", _button(_about_row(2), YELLOW, false), 40, OUT, 0)
 
 
 func _draw_bests() -> void:
