@@ -63,7 +63,7 @@ var _started := 0.0             # these three in seconds since the app started
 var _left := -1.0
 var _now := func() -> float: return Time.get_ticks_msec() / 1000.0
 var _resumed := false           # only the first return to the game can come from the picker
-var _second_try := false
+var _second_try := false        # opening the leaderboard signs in right away
 var _quiet := false             # this check was not asked for by the player
 var _load_after_auth := false
 var _rows_week := -1
@@ -159,6 +159,9 @@ func open() -> void:
 	note = ""
 	if signed_in:
 		_load_old()
+	elif _second_try:
+		signed_out = false
+		sign_in()
 	else:
 		signed_out = false
 		_load_after_auth = true
@@ -249,8 +252,8 @@ func on_pause() -> void:
 
 
 ## Google's sign-in at the start often fails after the player picked an account, because its servers
-## answer too slowly. Signing in again then works at once, without the picker. A quick return means
-## the player cancelled: leave them alone.
+## answer too slowly. Signing in again then works at once, without the picker. But a player who cancels
+## slowly looks the same, so the game never tries by itself: it waits until they open the leaderboard.
 func _picker_failed() -> bool:
 	var left := _left if _left >= 0.0 else _started
 	return left - _started < PICKER_OPENS and _now.call() - left >= GIVES_UP
@@ -261,7 +264,7 @@ func on_resume() -> void:
 	if not enabled():
 		return
 	if not signed_in:
-		_second_try = not _resumed and _picker_failed()
+		_second_try = _second_try or (not _resumed and _picker_failed())
 		_ask_auth()
 	else:
 		if pending > 0:
@@ -477,10 +480,6 @@ func _on_auth(ok: bool) -> void:
 		_add("auth")            # an old answer: ask how things are now
 		return
 	_signed(ok, kind)
-	if _second_try and kind == "auth":
-		_second_try = false
-		if not ok:
-			_add("signin")
 
 
 func _signed(ok: bool, kind: String) -> void:

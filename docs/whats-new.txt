@@ -2,6 +2,11 @@ What the game shows before an update. One block for each version code, up to 4 l
 Only the block of the version on the Play Store is shown. Keep a line under about 24 letters, so it
 fits on one row. Say what the player gets, best thing first, and only what is true.
 
+[4]
+Out of lives? Keep going
+Watch an ad, get all 3
+Twice in every run
+
 [3]
 Your new rank in one tap
 Smoother sign-in

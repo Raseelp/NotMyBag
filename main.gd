@@ -130,6 +130,10 @@ var players := {}
 
 var world := preload("res://leaderboard.gd").new()
 var updater := preload("res://updater.gd").new()
+var ads := preload("res://ads.gd").new()
+var refills := 0                # ads watched for new lives in this run
+var offer := false              # the result card has the refill button
+var best_before := 0            # my best when this run started
 var board_open := false
 var about_open := false
 var update_open := false
@@ -148,6 +152,12 @@ func _ready() -> void:
 	var play := preload("res://play_update.gd").new()
 	if play.connect_to_play():
 		updater.start(play, SITE)
+	add_child(ads)
+	ads.refilled.connect(_refill)
+	ads.full_done.connect(_start_run)
+	var google: Dictionary = ads.find()
+	if not google.is_empty():
+		ads.start(google)
 	_setup_audio()
 	_reset_run()
 	state = State.TITLE
@@ -169,10 +179,12 @@ func _notification(what: int) -> void:
 	if what == NOTIFICATION_APPLICATION_PAUSED and music:
 		music.stream_paused = true
 		world.on_pause()
+		ads.on_pause()
 	elif what == NOTIFICATION_APPLICATION_RESUMED and music:
 		music.stream_paused = not music_on
 		world.on_resume()
 		updater.on_resume()
+		ads.on_resume()
 
 
 # ---------- sound ----------
@@ -279,6 +291,8 @@ func _unhandled_input(event: InputEvent) -> void:
 
 
 func _press(finger: int, at: Vector2) -> void:
+	if ads.busy():
+		return      # an ad is on its way to the screen
 	if state == State.TITLE and t < PLAY_DELAY:
 		return      # the second half of a double tap, meant for what was there before
 	if board_open:
@@ -368,7 +382,10 @@ func _tap_about(at: Vector2) -> void:
 			_sound("tap")
 			OS.shell_open(SITE + ["privacy-policy.html", "licenses.txt"][i])
 			return
-	if _about_row(2).has_point(at) or not _about_card().has_point(at):
+	if ads.has_choices() and _about_row(3).has_point(at):
+		_sound("tap")
+		ads.open_choices()
+	elif _about_row(2).has_point(at) or not _about_card().has_point(at):
 		_sound("tap")
 		about_open = false
 		t = 0.0
@@ -381,11 +398,15 @@ func _close_world() -> void:
 
 
 func _tap_menu() -> bool:
-	if board_open or about_open or update_open:
+	if board_open or about_open or update_open or ads.busy():
 		return true
 	if (state == State.TITLE and t >= PLAY_DELAY) or (state == State.DEAD and t >= RETRY_DELAY):
 		_sound("tap")
-		_start_run()
+		if state == State.DEAD and ads.full_due():
+			world.other_window()
+			ads.show_full()         # the run starts when it closes
+		else:
+			_start_run()
 		return true
 	return state == State.DEAD
 
@@ -462,10 +483,16 @@ func _tap_result(at: Vector2) -> void:
 	elif _result_row(1).has_point(at):
 		_sound("tap")
 		_go(State.TITLE)
+	elif offer and ads.refill_ready() and _refill_button().has_point(at):
+		_sound("tap")
+		world.other_window()
+		ads.show_refill()
 
 
 ## Android back button, or Esc on a computer.
 func _back() -> void:
+	if ads.busy():
+		return
 	if board_open:
 		_close_world()
 	elif about_open:
@@ -520,6 +547,8 @@ func _reset_run() -> void:
 	shown_score = 0.0
 	combo = 0
 	lives = LIVES
+	refills = 0
+	best_before = best
 	done = 0
 	new_best = false
 	slow = 0
@@ -897,8 +926,10 @@ func _safe_card() -> Dictionary:
 
 
 func _record_run() -> void:
-	runs += 1
-	new_best = score > best
+	if refills == 0:            # after a refill it is still the same run
+		runs += 1
+		ads.count_run(runs)
+	new_best = score > best_before
 	best = maxi(best, score)
 	world.report(score, best)
 	_save()
@@ -906,9 +937,26 @@ func _record_run() -> void:
 
 func _finish() -> void:
 	_record_run()
-	show_rank = world.signed_in and score > 0     # decided once, so the card doesn't jump
+	show_rank = world.signed_in and score > 0     # both decided once, so the card doesn't jump
+	offer = refills < ads.REFILLS and ads.refill_ready()
 	_sound("best" if new_best else "over")
 	_go(State.DEAD)
+
+
+## The player watched the ad: all lives back, and the same run goes on after 3-2-1.
+func _refill() -> void:
+	if state != State.DEAD or not offer:
+		return
+	refills += 1
+	offer = false
+	lives = LIVES
+	life_t = 0.0
+	popups.clear()
+	p = clampf(p, 0.7, 1.0)     # like after any mistake: the missed bag is cleared
+	_advance()
+	paused = true
+	resume_t = RESUME_TIME
+	_save()
 
 
 # ---------- update ----------
@@ -924,6 +972,7 @@ func _process(delta: float) -> void:
 	world.tick(minf(delta, 0.1))
 	if state == State.TITLE and intro >= INTRO_END:
 		updater.tick(minf(delta, 0.1))
+	ads.tick(minf(delta, 0.1), state == State.TITLE and intro >= INTRO_END and not (board_open or about_open or update_open))
 	_update_music(delta)
 	queue_redraw()
 
@@ -984,6 +1033,7 @@ func _load() -> void:
 		vib_on = bool(cfg.get_value("audio", "vibration", true))
 		world.pending = int(cfg.get_value("world", "pending", 0))
 		world.pending_week = int(cfg.get_value("world", "week", 0))
+		ads.runs_since = int(cfg.get_value("ads", "runs", 0))
 
 
 func _save() -> void:
@@ -995,6 +1045,7 @@ func _save() -> void:
 	cfg.set_value("audio", "vibration", vib_on)
 	cfg.set_value("world", "pending", world.pending)
 	cfg.set_value("world", "week", world.pending_week)
+	cfg.set_value("ads", "runs", ads.runs_since)
 	cfg.save(save_path)
 
 
@@ -1007,6 +1058,7 @@ const ROW_GAP := 6.0
 const BOARD_PAD := 12.0
 const BOARD_Y := 112.0
 const BELT_Y := 470.0
+const REFILL_H := 140.0         # the refill button with its gap
 
 func _vh() -> float:
 	return get_viewport_rect().size.y - top_inset
@@ -1067,13 +1119,18 @@ func _best_chip(i: int) -> Rect2:       # 0 = my best, 1 = the world's best, ope
 
 
 func _result_card() -> Rect2:
-	var more := 48.0 if show_rank else 0.0
+	var more := (48.0 if show_rank else 0.0) + (REFILL_H if offer else 0.0)
 	return Rect2(W * 0.5 - 272.0, _vh() * 0.5 - 352.0 - more * 0.5, 544, 672 + more)
 
 
 func _result_row(i: int) -> Rect2:      # 0 = play again, 1 = quit
 	var r := _result_card()
 	return Rect2(r.position.x + 32, r.end.y - 240 + i * 112, r.size.x - 64, 96)
+
+
+func _refill_button() -> Rect2:         # above the other two
+	var r := _result_row(0)
+	return Rect2(r.position.x, r.position.y - REFILL_H, r.size.x, 124)
 
 
 func _about_button() -> Rect2:
@@ -1116,12 +1173,15 @@ func _update_lines() -> Array:
 
 
 func _about_card() -> Rect2:
-	return Rect2(W * 0.5 - 272.0, _vh() * 0.5 - 392.0, 544, 784)
+	var high := 872.0 + (112.0 if ads.has_choices() else 0.0)
+	return Rect2(W * 0.5 - 272.0, (_vh() - high) * 0.5, 544, high)
 
 
-func _about_row(i: int) -> Rect2:       # 0 = privacy policy, 1 = licences, 2 = close
+func _about_row(i: int) -> Rect2:       # 0 = privacy policy, 1 = licences, 2 = close, 3 = ad choices
+	if ads.has_choices() and i >= 2:
+		i = 5 - i               # close stays at the bottom
 	var r := _about_card()
-	return Rect2(r.position.x + 32, r.position.y + 424 + i * 112, r.size.x - 64, 96)
+	return Rect2(r.position.x + 32, r.position.y + 512 + i * 112, r.size.x - 64, 96)
 
 
 func _world_card() -> Rect2:
@@ -1594,13 +1654,15 @@ func _draw_update() -> void:
 func _draw_about() -> void:
 	var r := _about_card()
 	_draw_card(r, "ABOUT", Color("4B3C9E"))
-	for i in 3:
+	for i in 4:
 		var y := r.position.y + 136 + i * 88
-		_label(["MADE WITH GODOT ENGINE", "FONT: LILITA ONE", "PLAY GAMES ADD-ON"][i], Rect2(r.position.x + 32, y, r.size.x - 64, 40), 34, OUT, 0)
-		_label(["GODOTENGINE.ORG, MIT LICENCE", "JUAN MONTOREANO, SIL OPEN FONT LICENCE", "JACOB IBÁÑEZ SÁNCHEZ, MIT LICENCE"][i], Rect2(r.position.x + 32, y + 38, r.size.x - 64, 32), 24, LILAC, 0)
+		_label(["MADE WITH GODOT ENGINE", "FONT: LILITA ONE", "PLAY GAMES ADD-ON", "ADS ADD-ON"][i], Rect2(r.position.x + 32, y, r.size.x - 64, 40), 34, OUT, 0)
+		_label(["GODOTENGINE.ORG, MIT LICENCE", "JUAN MONTOREANO, SIL OPEN FONT LICENCE", "JACOB IBÁÑEZ SÁNCHEZ, MIT LICENCE", "POING STUDIOS, MIT LICENCE"][i], Rect2(r.position.x + 32, y + 38, r.size.x - 64, 32), 24, LILAC, 0)
 	_label("PRIVACY POLICY", _button(_about_row(0), Color.WHITE, false), 40, OUT, 0)
 	_label("LICENCES", _button(_about_row(1), Color.WHITE, false), 40, OUT, 0)
 	_label("CLOSE", _button(_about_row(2), YELLOW, false), 40, OUT, 0)
+	if ads.has_choices():
+		_label("AD CHOICES", _button(_about_row(3), Color.WHITE, false), 40, OUT, 0)
 
 
 func _draw_bests() -> void:
@@ -1645,7 +1707,7 @@ func _draw_result() -> void:
 		_label(world.rank_line(), Rect2(r.position.x + 32, r.position.y + 334, r.size.x - 64, 40), 32, Color("4B3C9E"), 0)
 	var half := (r.size.x - 64.0 - 16.0) * 0.5
 	for i in 2:
-		var q := Rect2(r.position.x + 32 + i * (half + 16), r.end.y - 328, half, 64)
+		var q := Rect2(r.position.x + 32 + i * (half + 16), r.end.y - 328 - (REFILL_H if offer else 0.0), half, 64)
 		draw_style_box(_box(Color("EFEAFF"), 16, 0), q)
 		var n: int = done if i == 0 else rule_count + 1
 		_label("%d %s%s" % [n, ["BAG", "RULE"][i], "" if n == 1 else "S"], q, 30, OUT, 0)
@@ -1653,7 +1715,27 @@ func _draw_result() -> void:
 		var row := _result_row(i)
 		row.position.y += (1.0 - k) * 80.0
 		_label(["PLAY AGAIN", "QUIT"][i], _button(row, YELLOW if i == 0 else Color.WHITE, false), 48, OUT if t >= RETRY_DELAY else Color(OUT, 0.35), 0)
+	if offer:
+		_draw_refill((1.0 - k) * 80.0)
 	_draw_switches()
+
+
+func _draw_refill(down: float) -> void:
+	var r := _refill_button()
+	r.position.y += down
+	var on: bool = ads.refill_ready()
+	var ink := Color.WHITE if on and t >= RETRY_DELAY else Color(1, 1, 1, 0.6)
+	var face := _button(r, Color("2A9D5C") if on else Color("8A86A6"), not on)
+	var text := "GET 3 LIVES BACK"
+	if not on:
+		text = "OPENING..." if ads.busy() else ("LOADING AD..." if ads.refill_loading() else "NO AD RIGHT NOW")
+	_label(text, Rect2(face.position.x + 20, face.position.y + 14, 324, 50), 38, ink, 0, HORIZONTAL_ALIGNMENT_LEFT)
+	_label("WATCH AN AD, KEEP GOING", Rect2(face.position.x + 20, face.position.y + 62, 324, 36), 25, ink, 0, HORIZONTAL_ALIGNMENT_LEFT)
+	# How many are left in this run: 2/2, then 1/2.
+	var badge := Rect2(face.end.x - 120.0, face.position.y + 14, 104, face.size.y - 28)
+	draw_style_box(_box(Color.WHITE, 16, 0), badge)
+	_label("%d/%d" % [ads.REFILLS - refills, ads.REFILLS], Rect2(badge.position.x, badge.position.y + 4, badge.size.x, 48), 44, OUT, 0)
+	_label("LEFT", Rect2(badge.position.x, badge.position.y + 52, badge.size.x, 28), 22, Color("4B3C9E"), 0)
 
 
 func _draw_world() -> void:
