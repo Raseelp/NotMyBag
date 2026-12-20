@@ -137,6 +137,7 @@ var best_before := 0            # my best when this run started
 var board_open := false
 var about_open := false
 var update_open := false
+var update_fill := 0.0          # how full the update button is drawn, follows the download
 var show_rank := false          # the result card has a line for the weekly rank
 
 
@@ -972,6 +973,10 @@ func _process(delta: float) -> void:
 	world.tick(minf(delta, 0.1))
 	if state == State.TITLE and intro >= INTRO_END:
 		updater.tick(minf(delta, 0.1))
+	if updater.step == updater.Step.DOWNLOADING:
+		update_fill = lerpf(update_fill, updater.progress, 1.0 - exp(-5.0 * minf(delta, 0.1)))
+	else:
+		update_fill = 0.0
 	ads.tick(minf(delta, 0.1), state == State.TITLE and intro >= INTRO_END and not (board_open or about_open or update_open))
 	_update_music(delta)
 	queue_redraw()
@@ -1634,6 +1639,10 @@ func _draw_update_button() -> void:
 			text = "RESTARTING..."
 	var on: bool = updater.step in [updater.Step.FOUND, updater.Step.READY]
 	var face := _button(_update_button(), YELLOW if on else Color.WHITE, not on)
+	if update_fill > 0.001:
+		var bar := face.grow(-6.0)      # inside the outline
+		bar.size.x = lerpf(36.0, bar.size.x, update_fill)   # never narrower than its round ends
+		draw_style_box(_box(Color("6FDC8C"), 18, 0), bar)
 	_label(text, face.grow_individual(-16, 0, -16, 0), 30, OUT, 0)
 
 
