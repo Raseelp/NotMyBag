@@ -15,9 +15,13 @@ const FIRST_RULE := 8           # bags before the first new rule
 const RULE_EVERY := 13          # bags between rules after that
 const FIXED_CARDS := 2          # star and sleeping; the game invents every card after these
 const MAX_EXTRA := 3            # extra rules on top of the colour card
+const NEW_EXTRA := 2            # the same in a new player's first runs
+const NEW_RUNS := 3             # how many runs that lasts; 0 = full board from the start
 const EASY_BAGS := 2            # first bags after a new rule: they show only that rule's sign
 const SLOW_BAGS := 3            # bags that ride slower after a new rule
 const SLOW_MULT := 1.5
+const AD_BAGS := 10             # bags that ride slower, with no new rule, after an ad gave the lives back
+const SIDE_BAGS := 3            # first bags of a run: the arrow buttons show which colour goes where
 const HARD_MULT := 1.25         # extra time for bags that need an extra thinking step
 const LIFE_COMBO := 10          # right answers in a row that win a life back
 const MAX_MULT := 8
@@ -54,6 +58,9 @@ const UI_FONT := preload("res://fonts/LilitaOne-Regular.ttf")  # SIL Open Font L
 const LAUNCH_PIC := preload("res://icons/launch_screen.png")   # the same picture Android shows at launch
 const LAUNCH_COL := Color("6A55C8")     # same as the launch screen in both export presets and boot_splash/bg_color
 const MUSIC_DB := -11.0
+const TRIP := true              # the trip around the world; false takes it out of the game
+const CityArt := preload("res://city_art.gd")
+const Special := preload("res://special.gd")  # the city's own bag, with a switch for each
 const SITE := "https://raseelp.github.io/NotMyBag/"      # the docs folder of the repo
 # Made by tools/make_audio.py. The number is the volume in dB.
 const SOUNDS := {
@@ -80,6 +87,11 @@ var t := 0.0                    # time in the current state
 var belt := 0.0
 
 var red_side := -1              # where red goes; blue goes the other way
+var sides_changed := false      # red and blue go the other way than at the end of the last run
+var last_acts := {}             # what each card said the last time it came up, also in earlier runs
+var changed := false            # the newest card says something else than last time
+var max_extra := MAX_EXTRA      # for this run
+var calm := 0                   # bags after an ad refill that stay simple: no new rule, no special bag
 var rules: Array = []           # extra cards {sign, col, act}, oldest first, last = top card
 var seen: Array = []            # signs that have appeared in this run
 var recent: Array = []          # what the last few cards looked for
@@ -112,6 +124,7 @@ var oops_text := ""
 var oops_rule := -1             # index of the card to highlight, -1 = colour card
 
 var presses := {}               # finger index (-1 = mouse) -> where it went down
+var fingers := {}               # the same, but where it is now
 var top_inset := 0.0            # height of a camera cutout, in design pixels
 var drag := 0.0
 var popups: Array = []
@@ -131,6 +144,18 @@ var players := {}
 var world := preload("res://leaderboard.gd").new()
 var updater := preload("res://updater.gd").new()
 var ads := preload("res://ads.gd").new()
+var trip := preload("res://trip.gd").new()
+var special := Special.new()
+var meeting := false            # the belt stopped to show a special bag, not a rule
+var sky := preload("res://scenery.gd").new()
+var scene := preload("res://scenery.gd").new()
+var city := 0                   # the city being drawn
+var right := 0                  # right answers in this run
+var right_added := 0            # how many of them the trip already has
+var passport_open := false
+var arrival := 0                # the stop being celebrated, 0 = none
+var arrival_t := 0.0
+var still := false              # the phone asks for less movement
 var refills := 0                # ads watched for new lives in this run
 var offer := false              # the result card has the refill button
 var best_before := 0            # my best when this run started
@@ -144,6 +169,11 @@ var show_rank := false          # the result card has a line for the weekly rank
 func _ready() -> void:
 	rng.randomize()
 	lab.randomize()
+	sky.moving = true
+	for layer in [sky, scene]:
+		layer.game = self
+		layer.show_behind_parent = true
+		add_child(layer)
 	add_child(world)
 	_load()
 	world.pending_changed.connect(_save)
@@ -165,6 +195,7 @@ func _ready() -> void:
 	_find_cutout()
 	if DisplayServer.accessibility_should_reduce_animation() == 1:
 		intro = INTRO_END
+		still = true
 
 
 func _notification(what: int) -> void:
@@ -281,13 +312,16 @@ func _unhandled_input(event: InputEvent) -> void:
 				_swipe(-1)
 			KEY_RIGHT, KEY_D:
 				_swipe(1)
+			KEY_UP, KEY_W:
+				if not _unwrap():
+					_swipe(Special.UP)
 			KEY_SPACE, KEY_ENTER:
 				if paused:
 					_resume()
 				else:
 					_tap_menu()
 			KEY_ESCAPE, KEY_P:
-				if _in_run() or board_open or about_open or update_open:
+				if _in_run() or board_open or about_open or update_open or passport_open or arrival > 0:
 					_back()
 
 
@@ -302,6 +336,10 @@ func _press(finger: int, at: Vector2) -> void:
 		_tap_about(at)
 	elif update_open:
 		_tap_update(at)
+	elif arrival > 0:
+		_tap_arrival(at)
+	elif passport_open:
+		_tap_passport(at)
 	elif paused:
 		_tap_pause_menu(at)
 	elif state == State.TITLE and _about_button().grow(8.0).has_point(at):
@@ -310,6 +348,10 @@ func _press(finger: int, at: Vector2) -> void:
 		t = 0.0
 	elif state == State.TITLE and _update_shown() and _update_button().grow(8.0).has_point(at):
 		_tap_update_button()
+	elif TRIP and state == State.TITLE and _trip_button().has_point(at):
+		_sound("tap")
+		passport_open = true
+		t = 0.0
 	elif state == State.TITLE and world.enabled() and _best_chip(1).grow(8.0).has_point(at):
 		_sound("tap")
 		board_open = true
@@ -323,6 +365,7 @@ func _press(finger: int, at: Vector2) -> void:
 			_tap_result(at)
 	elif not _tap_switch(at) and not _tap_menu():
 		presses[finger] = at
+		fingers[finger] = at
 		drag = 0.0
 
 
@@ -331,10 +374,15 @@ func _move(finger: int, at: Vector2) -> void:
 		return
 	var d: Vector2 = at - presses[finger]
 	drag = d.x
+	fingers[finger] = at
 	if absf(d.x) >= SWIPE_DIST and absf(d.x) > absf(d.y):
 		presses.erase(finger)       # one swipe per touch, so it can't hit the next bag too
 		drag = 0.0
 		_swipe(-1 if d.x < 0.0 else 1)
+	elif d.y <= -SWIPE_DIST and p >= 0.0 and Special.kind_of(cur) == Special.TAXI:
+		presses.erase(finger)
+		drag = 0.0
+		_swipe(Special.UP)
 
 
 func _release(finger: int, at: Vector2) -> void:
@@ -343,6 +391,8 @@ func _release(finger: int, at: Vector2) -> void:
 	var from: Vector2 = presses[finger]
 	presses.erase(finger)
 	drag = 0.0
+	if _unwrap():
+		return
 	# No swipe happened: a tap on a side button counts as one.
 	for side in [-1, 1]:
 		if _chute(side).has_point(from) and _chute(side).has_point(at):
@@ -399,11 +449,17 @@ func _close_world() -> void:
 
 
 func _tap_menu() -> bool:
-	if board_open or about_open or update_open or ads.busy():
+	if arrival > 0:
+		_close_arrival()
+		return true
+	if board_open or about_open or update_open or passport_open or ads.busy():
 		return true
 	if (state == State.TITLE and t >= PLAY_DELAY) or (state == State.DEAD and t >= RETRY_DELAY):
 		_sound("tap")
-		if state == State.DEAD and ads.full_due():
+		if TRIP and trip.waiting():
+			trip.tick(0.0, true)
+			_arrive()               # too quick for the bar: the new city comes first
+		elif state == State.DEAD and ads.full_due():
 			world.other_window()
 			ads.show_full()         # the run starts when it closes
 		else:
@@ -414,8 +470,25 @@ func _tap_menu() -> bool:
 
 func _swipe(side: int) -> void:
 	# Below 0 the bag is still behind the curtain, so this is a double swipe.
-	if state == State.PLAY and not paused and p >= 0.0:
-		_answer(side)
+	if state != State.PLAY or paused or p < 0.0:
+		return
+	if side == Special.UP and Special.kind_of(cur) != Special.TAXI:
+		return                  # only taxis go up
+	if Special.holds(cur, side):
+		_sound("tap")
+		_buzz(15)
+		_popup({Special.MUMMY: "TAP IT!", Special.SUMO: "AGAIN!"}.get(cur.kind, "WAIT!"), _bag_pos(p) - Vector2(0, 150), 54, Color.WHITE, 0.6)
+		return
+	_answer(side)
+
+
+## A tap anywhere takes the bandages off a mummy bag.
+func _unwrap() -> bool:
+	if state != State.PLAY or paused or p < 0.0 or not Special.unwrap(cur):
+		return false
+	_sound("sleeper")
+	_buzz(15)
+	return true
 
 
 # ---------- pause ----------
@@ -500,6 +573,10 @@ func _back() -> void:
 		about_open = false
 	elif update_open:
 		update_open = false
+	elif arrival > 0:
+		_close_arrival()
+	elif passport_open:
+		passport_open = false
 	elif state == State.TITLE:
 		get_tree().quit()
 	elif state == State.DEAD:
@@ -508,6 +585,58 @@ func _back() -> void:
 		_resume()
 	else:
 		_pause()
+
+
+# ---------- the trip ----------
+
+func _update_trip(d: float) -> void:
+	arrival_t += d
+	var menu := state == State.DEAD or (state == State.TITLE and intro >= INTRO_END)
+	if not menu or t < 0.5 or arrival > 0 or board_open or about_open or update_open or passport_open or ads.busy():
+		return
+	if trip.tick(d, still):
+		_arrive()
+
+
+func _arrive() -> void:
+	trip.arrive()
+	arrival = trip.stop
+	arrival_t = 0.0
+	_sound("levelup")
+	_buzz(60)
+	_save()
+
+
+func _close_arrival() -> void:
+	if arrival_t < RETRY_DELAY:
+		return
+	_sound("tap")
+	arrival = 0
+	if state == State.TITLE:
+		city = trip.place
+		t = 0.0
+	else:
+		t = 0.25                # the buttons below wait a moment, so a double tap can't hit them
+
+
+func _tap_arrival(at: Vector2) -> void:
+	if _arrival_button().has_point(at) or not _arrival_card().has_point(at):
+		_close_arrival()
+
+
+func _tap_passport(at: Vector2) -> void:
+	for i in trip.CITIES.size():
+		if _passport_cell(i).has_point(at):
+			if trip.reached(i) and trip.place != i:
+				_sound("tap")
+				trip.place = i
+				city = i
+				_save()
+			return
+	if _passport_close().has_point(at) or not _passport_card().has_point(at):
+		_sound("tap")
+		passport_open = false
+		t = 0.0
 
 
 func _quit_run() -> void:
@@ -534,7 +663,11 @@ func _update_pause(d: float) -> void:
 # ---------- run ----------
 
 func _reset_run() -> void:
+	var before := red_side if done > 0 else 0
 	red_side = -1 if rng.randf() < 0.5 else 1
+	sides_changed = before != 0 and before != red_side
+	max_extra = NEW_EXTRA if runs < NEW_RUNS else MAX_EXTRA
+	changed = false
 	rules.clear()
 	seen.clear()
 	recent.clear()
@@ -551,14 +684,20 @@ func _reset_run() -> void:
 	refills = 0
 	best_before = best
 	done = 0
+	right = 0
+	right_added = 0
+	city = trip.place if TRIP else 0
 	new_best = false
 	slow = 0
 	easy = 0
+	calm = 0
 	life_t = 1.0
 	paused = false
 	resume_t = 0.0
 	rewound = false
 	swapped = false
+	meeting = false
+	special.reset(rng)
 	p = -0.3
 	cur = _make_bag(rng, rules, -1)
 	nxt = _make_bag(rng, rules, cur.col)
@@ -573,6 +712,8 @@ func _start_run() -> void:
 
 func _go(s: State) -> void:
 	state = s
+	if s == State.TITLE:
+		city = trip.place if TRIP else 0
 	t = 0.0
 
 
@@ -666,6 +807,8 @@ func _matches(card: Dictionary, b: Dictionary) -> bool:
 ## Right answer for a bag: side -1 / 1, or 0 for don't touch, plus the card that decides.
 ## clash = "opposite of don't touch", which means nothing, so no such bag is ever used.
 func _decide(b: Dictionary, board: Array = rules, red: int = red_side, from: int = 99) -> Dictionary:
+	if Special.kind_of(b) == Special.TAXI:
+		return {"side": Special.UP, "rule": -2, "hard": false, "clash": false}
 	for i in range(mini(from, board.size() - 1), -1, -1):
 		var card: Dictionary = board[i]
 		if not _matches(card, b):
@@ -708,6 +851,7 @@ func _answer(side: int) -> void:
 	var d := _decide(cur)
 	done += 1
 	if side == d.side:
+		right += Special.worth(cur)
 		combo += 1
 		bump_t = 0.0
 		_buzz(15)
@@ -717,21 +861,29 @@ func _answer(side: int) -> void:
 			_sound("sleeper")
 		else:
 			_sound("right", pow(2.0, [0, 2, 4, 7, 9][combo % COMBO_STEP] / 12.0))
-		var pts := (20 if side == 0 else 5 + roundi(15.0 * (1.0 - clampf(p, 0.0, 1.0)))) * _mult()
+		var pts := (20 if side == 0 else 5 + roundi(15.0 * (1.0 - Special.part(cur, p)))) * _mult()
 		score += pts
 		if combo % LIFE_COMBO == 0 and lives < LIVES:
 			lives += 1
 			life_t = 0.0
 			_popup("+1 LIFE!", _bag_pos(p) - Vector2(0, 60), 60, Color.WHITE, 1.2)
 		_popup("+%d" % pts, _bag_pos(p) - Vector2(0, 150), 54, YELLOW, 0.7)
+		if Special.kind_of(cur) > 0:
+			special.known |= 1 << Special.kind_of(cur)
+			_popup("+%d BAGS" % Special.worth(cur), _bag_pos(p) - Vector2(0, 220), 44, Color.WHITE, 0.9)
+		Special.reveal(cur)
 		gone.append({"bag": cur, "side": side, "t": 0.0, "pos": _bag_pos(p), "scale": _bag_scale(p)})
 		_advance()
 		return
 	combo = 0
 	lives -= 1
 	oops_title = "TOO SLOW!" if side == 0 else "WRONG BAG!"
-	oops_text = _explain(cur, d)
-	oops_rule = d.rule
+	oops_text = Special.slip(cur, side)
+	oops_rule = -2              # no card to blame
+	if oops_text == "":
+		oops_text = _explain(cur, d)
+		oops_rule = d.rule
+	Special.reveal(cur)
 	_sound("slow" if side == 0 else "wrong")
 	_buzz(140)
 	_end_press()
@@ -745,6 +897,9 @@ func _mult() -> int:
 func _advance() -> void:
 	p = maxf(p - 1.0, -0.3)
 	cur = nxt
+	if Special.kind_of(cur) == Special.TAXI:
+		for f in presses:
+			presses[f] = fingers[f]     # going up starts to count here, not on the bag before
 	rewound = false
 	if done == next_rule - 1:
 		# The next bag is the first one after the new rule, so pick that rule now.
@@ -753,19 +908,35 @@ func _advance() -> void:
 		elif coming.is_empty():
 			coming = _safe_card()
 		easy = EASY_BAGS
-	if easy > 0:
+	var simple := easy > 0
+	if simple:
 		easy -= 1
 		nxt = _easy_bag()
 	else:
 		nxt = _make_bag(rng, rules, cur.col)
+	nxt = special.dress(self, nxt, simple)
 	slow = maxi(slow - 1, 0)
+	calm = maxi(calm - 1, 0)
 	if done >= next_rule:
 		_new_rule()
+	elif Special.kind_of(cur) > 0 and not special.met and not special.knows(cur.kind):
+		_meet()
 	elif state != State.PLAY:
 		_go(State.PLAY)
 
 
+## The first special bag: the belt stops and says what to do, until the player has got one right.
+func _meet() -> void:
+	special.met = true
+	meeting = true
+	_sound("rule")
+	_buzz(40)
+	_end_press()
+	_go(State.RULE)
+
+
 func _new_rule() -> void:
+	meeting = false
 	next_rule = done + RULE_EVERY
 	rule_count += 1
 	swapped = coming.has("swap")
@@ -773,7 +944,7 @@ func _new_rule() -> void:
 		red_side = -red_side
 		banner = "RED AND BLUE SWAPPED!"
 	else:
-		grew = rules.size() < MAX_EXTRA
+		grew = rules.size() < max_extra
 		rules = _board_after(coming)
 		recent.append(coming.sign)
 		if recent.size() > 4:
@@ -781,9 +952,13 @@ func _new_rule() -> void:
 		if coming.sign < SIGNS and coming.sign not in seen:
 			seen.append(coming.sign)
 		banner = _card_text(coming) + "!"
+	var key := "" if swapped else _card_name(coming)
+	changed = not swapped and last_acts.get(key, coming.act) != coming.act
+	if not swapped:
+		last_acts[key] = coming.act
 	coming = {}
 	idea = {}
-	slow = SLOW_BAGS
+	slow = maxi(slow, SLOW_BAGS)
 	_sound("rule")
 	_buzz(40)
 	_end_press()
@@ -808,7 +983,7 @@ func _any_side(dice: RandomNumberGenerator) -> int:
 func _board_after(news: Dictionary) -> Array:
 	var board := rules.duplicate()
 	if not news.has("swap"):
-		if board.size() >= MAX_EXTRA:
+		if board.size() >= max_extra:
 			board.pop_front()
 		board.append(news)
 	return board
@@ -932,6 +1107,9 @@ func _record_run() -> void:
 		ads.count_run(runs)
 	new_best = score > best_before
 	best = maxi(best, score)
+	if TRIP:
+		trip.add(right - right_added)
+		right_added = right
 	world.report(score, best)
 	_save()
 
@@ -953,8 +1131,15 @@ func _refill() -> void:
 	lives = LIVES
 	life_t = 0.0
 	popups.clear()
+	if done < next_rule - 1:    # a rule that is already on its way still comes
+		next_rule = maxi(next_rule, done + AD_BAGS)
+	calm = AD_BAGS
+	special.rush = 0            # a scooter rush cut short by the game over doesn't come back
+	if Special.kind_of(nxt) > 0:
+		nxt = _make_bag(rng, rules, cur.col)
 	p = clampf(p, 0.7, 1.0)     # like after any mistake: the missed bag is cleared
 	_advance()
+	slow = AD_BAGS
 	paused = true
 	resume_t = RESUME_TIME
 	_save()
@@ -977,15 +1162,25 @@ func _process(delta: float) -> void:
 		update_fill = lerpf(update_fill, updater.progress, 1.0 - exp(-5.0 * minf(delta, 0.1)))
 	else:
 		update_fill = 0.0
-	ads.tick(minf(delta, 0.1), state == State.TITLE and intro >= INTRO_END and not (board_open or about_open or update_open))
+	ads.tick(minf(delta, 0.1), state == State.TITLE and intro >= INTRO_END and not (board_open or about_open or update_open or passport_open or arrival > 0))
+	if TRIP:
+		_update_trip(minf(delta, 0.1))
 	_update_music(delta)
+	_show_city()
 	queue_redraw()
+
+
+func _show_city() -> void:
+	var view := get_viewport_rect().size
+	var area := Rect2((W - view.x) * 0.5, -top_inset, view.x, view.y)
+	sky.show_city(city, area, 0.0 if still else clock)     # clouds stand still when the phone asks for less motion
+	scene.show_city(city, area, clock)
 
 
 func _ride_time() -> float:
 	var s := TIME_LATE + (TIME_START - TIME_LATE) * exp(-done / TIME_N) - TIME_CREEP * done
 	s = maxf(s, TIME_MIN) * (SLOW_MULT if slow > 0 else 1.0)
-	return s * (HARD_MULT if _decide(cur).hard else 1.0)
+	return maxf(s * (HARD_MULT if _decide(cur).hard else 1.0) * Special.time(cur), TIME_MIN)
 
 
 func _tick(d: float) -> void:
@@ -1012,6 +1207,7 @@ func _tick(d: float) -> void:
 				v *= 1.35       # waiting for a sleeper shouldn't drag
 			p += v * d
 			belt += v * d
+			Special.ride(cur, p, d)
 			if p >= 1.0:
 				_answer(0)
 		State.RULE:
@@ -1038,6 +1234,8 @@ func _load() -> void:
 		vib_on = bool(cfg.get_value("audio", "vibration", true))
 		world.pending = int(cfg.get_value("world", "pending", 0))
 		world.pending_week = int(cfg.get_value("world", "week", 0))
+		trip.read(int(cfg.get_value("trip", "bags", 0)), int(cfg.get_value("trip", "stop", 0)), int(cfg.get_value("trip", "place", 0)))
+		special.known = int(cfg.get_value("trip", "known", 0))
 		ads.runs_since = int(cfg.get_value("ads", "runs", 0))
 
 
@@ -1050,8 +1248,14 @@ func _save() -> void:
 	cfg.set_value("audio", "vibration", vib_on)
 	cfg.set_value("world", "pending", world.pending)
 	cfg.set_value("world", "week", world.pending_week)
+	cfg.set_value("trip", "bags", trip.total + right - right_added)      # the same
+	cfg.set_value("trip", "stop", trip.stop)
+	cfg.set_value("trip", "place", trip.place)
+	cfg.set_value("trip", "known", special.known)
 	cfg.set_value("ads", "runs", ads.runs_since)
-	cfg.save(save_path)
+	# Written next to it first: if the phone stops the app halfway, the old file is still whole.
+	if cfg.save(save_path + ".new") == OK:
+		DirAccess.rename_absolute(save_path + ".new", save_path)
 
 
 # ---------- layout ----------
@@ -1063,6 +1267,7 @@ const ROW_GAP := 6.0
 const BOARD_PAD := 12.0
 const BOARD_Y := 112.0
 const BELT_Y := 470.0
+const RUN_H := 40.0              # the line with the bags of this run on the result card
 const REFILL_H := 140.0         # the refill button with its gap
 
 func _vh() -> float:
@@ -1124,7 +1329,7 @@ func _best_chip(i: int) -> Rect2:       # 0 = my best, 1 = the world's best, ope
 
 
 func _result_card() -> Rect2:
-	var more := (48.0 if show_rank else 0.0) + (REFILL_H if offer else 0.0)
+	var more := (48.0 if show_rank else 0.0) + (REFILL_H if offer else 0.0) + (RUN_H if TRIP else 0.0)
 	return Rect2(W * 0.5 - 272.0, _vh() * 0.5 - 352.0 - more * 0.5, 544, 672 + more)
 
 
@@ -1136,6 +1341,34 @@ func _result_row(i: int) -> Rect2:      # 0 = play again, 1 = quit
 func _refill_button() -> Rect2:         # above the other two
 	var r := _result_row(0)
 	return Rect2(r.position.x, r.position.y - REFILL_H, r.size.x, 124)
+
+
+func _trip_button() -> Rect2:
+	return Rect2(M, _play_button().position.y - 120.0, W - M * 2.0, 104)
+
+
+func _passport_card() -> Rect2:
+	return Rect2(M, (_vh() - 1032.0) * 0.5, W - M * 2.0, 1032)
+
+
+func _passport_cell(i: int) -> Rect2:
+	var r := _passport_card()
+	var half := (r.size.x - 48.0 - 16.0) * 0.5
+	return Rect2(r.position.x + 24 + (i % 2) * (half + 16), r.position.y + 128 + (i / 2) * 192, half, 176)
+
+
+func _passport_close() -> Rect2:
+	var r := _passport_card()
+	return Rect2(r.get_center().x - 168.0, r.end.y - 120, 336, 88)
+
+
+func _arrival_card() -> Rect2:
+	return Rect2(W * 0.5 - 272.0, _vh() * 0.5 - 404.0, 544, 808)
+
+
+func _arrival_button() -> Rect2:
+	var r := _arrival_card()
+	return Rect2(r.position.x + 32, r.end.y - 128, r.size.x - 64, 96)
 
 
 func _about_button() -> Rect2:
@@ -1225,7 +1458,7 @@ func _world_action() -> Rect2:          # sign in or try again
 func _draw() -> void:
 	var view := get_viewport_rect().size
 	position = Vector2((view.x - W) * 0.5, top_inset)     # centred on wide screens
-	_draw_airport(view)
+	_draw_belt()
 	match state:
 		State.TITLE:
 			_draw_title()       # also under the opening, so its letters are ready when it shows
@@ -1236,6 +1469,9 @@ func _draw() -> void:
 			_draw_board()
 			draw_rect(Rect2(-position, view), Color(OUT, 0.55 * minf(t / 0.2, 1.0)))
 			_draw_result()
+			if arrival > 0:
+				draw_rect(Rect2(-position, view), Color(OUT, 0.55))
+				_draw_arrival()
 			return
 	for side in [-1, 1]:
 		_draw_chute(side)
@@ -1257,6 +1493,9 @@ func _draw() -> void:
 	for g in gone:
 		var k: float = g.t / 0.4
 		var to := Vector2(W * 0.5, _vh() + 260.0)
+		if g.side == Special.UP:
+			_draw_bag(g.bag, g.pos.lerp(Vector2(W * 0.5, -260.0), k * k), g.scale * (1.0 - 0.4 * k), 0.0)
+			continue
 		if g.side != 0:
 			to = _chute(g.side).get_center()
 		var from: Vector2 = g.pos
@@ -1266,26 +1505,28 @@ func _draw() -> void:
 	for q in popups:
 		var a: float = clampf((q.life - q.t) * 5.0, 0.0, 1.0)
 		_label(q.text, Rect2(q.pos.x - 200, q.pos.y - 40 - q.t * 70.0, 400, 60), q.size, Color(q.col, a), 14)
-	if state == State.RULE:
-		_draw_banner("NEW RULE", banner, Color("4B3C9E"))
+	var kind := Special.kind_of(cur)
+	if state == State.RULE and meeting:
+		_draw_banner(Special.NAMES[kind], Special.HOW[kind], Color("1E7F86"))
+	elif state == State.RULE:
+		var other: bool = not swapped and rules[-1].act == OPPOSITE
+		_draw_banner("THIS RULE CHANGED" if changed else "NEW RULE", banner, Color("4B3C9E"), other, 38 if changed else 28)
+		if other and t >= 0.12:
+			_swap_icon(_badge(Color("7C4DDB")), 20.0)
 	elif state == State.OOPS:
-		_draw_banner(oops_title, oops_text, Color("C9304A"))
+		_draw_oops()
 	elif done < 2:
-		_label("SWIPE THE BAG!", Rect2(0, _vh() - 136, W, 56), 44, Color.WHITE, 14)
+		_label("RED AND BLUE SWAPPED!" if sides_changed else "SWIPE THE BAG!", Rect2(0, _vh() - 136, W, 56), 44, Color.WHITE, 14)
+	elif kind > 0 and not special.knows(kind):
+		_label(Special.HOW[kind], Rect2(M, _vh() - 136, W - M * 2.0, 56), 44, Color.WHITE, 14)
 
 
-func _draw_airport(view: Vector2) -> void:
-	var left := -position.x
+func _draw_belt() -> void:
+	if city == 2:               # the only part of a city that moves
+		draw_set_transform(Vector2(640, 262.0 + (0.0 if still else sin(clock * 0.7) * 7.0)), 0.0 if still else sin(clock * 0.5) * 0.04)
+		CityArt.balloon(self)
+		draw_set_transform(Vector2.ZERO)
 	var h := _vh()
-	draw_rect(Rect2(left, -top_inset, view.x, 450 + top_inset), Color("58C4FF"))
-	for c in [[90.0, 190.0, 1.1, 9.0], [420.0, 330.0, 1.5, 6.0], [650.0, 250.0, 0.9, 12.0]]:
-		var x := left + fposmod(c[0] + clock * c[3] - left, view.x + 200.0) - 100.0
-		for q in [[0, 0, 30], [34, 8, 23], [-34, 8, 22]]:
-			draw_circle(Vector2(x + q[0] * c[2], c[1] + q[1] * c[2]), q[2] * c[2], Color(1, 1, 1, 0.75), true, -1.0, true)
-	draw_rect(Rect2(left, 446, view.x, 174), Color("8FE7E2"))
-	draw_rect(Rect2(left, 446, view.x, 8), OUT)
-	draw_rect(Rect2(left, 620, view.x, h - 620), Color("F6D9A8"))
-	draw_rect(Rect2(left, 616, view.x, 8), OUT)
 	# Belt with moving slats.
 	var c := W * 0.5
 	var a := _belt_half(BELT_Y)
@@ -1307,7 +1548,10 @@ func _draw_airport(view: Vector2) -> void:
 func _draw_curtain() -> void:
 	for i in 6:
 		draw_style_box(_box(Color("7A74B0") if i % 2 else Color("5D5890"), 4, 5), Rect2(W * 0.5 - 108 + i * 36, 486, 37, 62 - (i % 2) * 8))
-	draw_style_box(_box(Color("FF5A7A"), 16), Rect2(W * 0.5 - 126, 452, 252, 42))
+	var head := Rect2(W * 0.5 - 126, 452, 252, 42)
+	draw_style_box(_box(Color("FF5A7A"), 16), head)
+	if city > 0:
+		_label(trip.CITIES[city].name, head, 30, Color.WHITE, 8)
 
 
 func _draw_chute(side: int) -> void:
@@ -1315,6 +1559,11 @@ func _draw_chute(side: int) -> void:
 	var down := gone.any(func(g): return g.side == side and g.t < 0.3)
 	var r := _button(_chute(side), SIDE_COLS[side], down)
 	_arrow(r.get_center(), side, 34.0, Color.WHITE, true)
+	if done < SIDE_BAGS and state != State.DEAD:
+		var c := 0 if side == red_side else 1
+		var at := Vector2(r.get_center().x, r.position.y - 46.0)
+		_mini_bag(at, BAG_COLS[c], false, 2.0)
+		_pattern(c, at + Vector2(0, 6), Vector2(28, 16), 2, 2)
 
 
 # ---------- top of the screen ----------
@@ -1345,10 +1594,11 @@ func _draw_hud() -> void:
 
 func _draw_board() -> void:
 	var rows := rules.size() + 1
+	var ruling := state == State.RULE and not meeting
 	var k := 1.0
-	if state == State.RULE:
+	if ruling:
 		k = 1.0 - pow(1.0 - clampf(t / 0.35, 0.0, 1.0), 3.0)
-	var is_new := state == State.RULE and not swapped
+	var is_new := ruling and not swapped
 	var shown := rows - (1.0 - k if is_new and grew else 0.0)
 	var head := 30.0 if rules.size() > 0 else 0.0
 	var r := Rect2(M, BOARD_Y, W - M * 2.0, BOARD_PAD * 2.0 + head + shown * (ROW_H + ROW_GAP) - ROW_GAP)
@@ -1360,7 +1610,7 @@ func _draw_board() -> void:
 		var slot := rules.size() - 1 - i
 		var fresh := is_new and slot == 0
 		_draw_rule_row(_row(slot if not is_new or fresh else slot - 1.0 + k, head), rules[i], slot == 0, fresh, state == State.OOPS and oops_rule == i, k if fresh else 1.0)
-	_draw_colour_row(_row(rows - 1 if not (is_new and grew) else rows - 2.0 + k, head), state == State.RULE and swapped, state == State.OOPS and oops_rule < 0)
+	_draw_colour_row(_row(rows - 1 if not (is_new and grew) else rows - 2.0 + k, head), (ruling and swapped) or (sides_changed and done < SIDE_BAGS), state == State.OOPS and oops_rule == -1)
 
 
 func _row(slot: float, head: float) -> Rect2:
@@ -1371,7 +1621,7 @@ func _row_col(top: bool, fresh: bool, hot: bool) -> Color:
 	if hot:
 		return Color("FFB3C0")
 	if fresh:
-		return YELLOW if fposmod(clock * 3.0, 1.0) < 0.5 else Color("FFF6C2")
+		return YELLOW if still or fposmod(clock * 3.0, 1.0) < 0.5 else Color("FFF6C2")     # no blinking when the phone asks for less motion
 	return Color("FFF0A8") if top else Color("EFEAFF")
 
 
@@ -1389,7 +1639,9 @@ func _draw_rule_row(r: Rect2, rule: Dictionary, top: bool, fresh: bool, hot: boo
 		LEAVE:
 			_pill(pill, Color("E0314B"), "DON'T TOUCH")
 		OPPOSITE:
-			_pill(pill, Color("7C4DDB"), "OPPOSITE")
+			_pill(pill, Color("7C4DDB"), "")
+			_swap_icon(Vector2(pill.position.x + 26.0, pill.get_center().y), 13.0)
+			_label("OPPOSITE", Rect2(pill.position.x + 46, pill.position.y, pill.size.x - 54, pill.size.y), 24, Color.WHITE, 0)
 		_:
 			_pill(pill, SIDE_COLS[rule.act], "", rule.act)
 
@@ -1461,15 +1713,46 @@ func _pill(r: Rect2, col: Color, text: String, side: int = 0) -> void:
 		_arrow(r.get_center(), side, 15.0, Color.WHITE, false)
 
 
-## Full-width strip for news and mistakes, always in the same place.
-func _draw_banner(small: String, big: String, col: Color) -> void:
+## Two arrows passing each other, u wide to each side: the other way round.
+func _swap_icon(c: Vector2, u: float) -> void:
+	for side in [-1, 1]:
+		_arrow(c + Vector2(0, side * u * 0.55), side, u, Color.WHITE, false, 0.28, 0.5)
+
+
+## Full-width strip for news and mistakes, always in the same place. badge = leave room for a sign on the left.
+func _draw_banner(small: String, big: String, col: Color, badge := false, small_size := 28) -> void:
 	var k := 1.0 - pow(1.0 - clampf(t / 0.2, 0.0, 1.0), 3.0)
 	var r := Rect2(-position.x - 10.0, 540.0 - 64.0 * k, get_viewport_rect().size.x + 20.0, 128.0 * k)
 	draw_rect(r.grow_individual(0, 6, 0, 6), OUT)
 	draw_rect(r, col)
 	if k > 0.9:
-		_label(small, Rect2(0, 490, W, 34), 28, YELLOW, 0)
-		_label(big, Rect2(M, 526, W - M * 2.0, 64), 48, Color.WHITE, 0)
+		var x := M + (100.0 if badge else 0.0)
+		_label(small, Rect2(x, 490, W - M - x, 34), small_size, YELLOW, 0)
+		_label(big, Rect2(x, 526, W - M - x, 64), 48, Color.WHITE, 0)
+
+
+## The round sign at the left of the strip. Returns its middle.
+func _badge(col: Color) -> Vector2:
+	var c := Vector2(M + 40.0, 540.0)
+	draw_circle(c, 42.0, OUT, true, -1.0, true)
+	draw_circle(c, 35.0, col, true, -1.0, true)
+	return c
+
+
+## A mistake. Too slow and wrong side have their own colour and sign, so they can't be mixed up.
+func _draw_oops() -> void:
+	var late := oops_title == "TOO SLOW!"
+	_draw_banner(oops_title, oops_text, Color("A85A00") if late else Color("C9304A"), true, 44)
+	if t < 0.12:                # the strip is still opening
+		return
+	var c := _badge(Color.WHITE)
+	if late:                    # a clock
+		draw_line(c, c - Vector2(0, 22), OUT, 7.0, true)
+		draw_line(c, c + Vector2(15, 8), OUT, 7.0, true)
+		draw_circle(c, 5.0, OUT, true, -1.0, true)
+	else:                       # a cross
+		for x in [-14.0, 14.0]:
+			draw_line(c + Vector2(x, -14), c + Vector2(-x, 14), Color("C9304A"), 10.0, true)
 
 
 # ---------- opening ----------
@@ -1602,7 +1885,11 @@ func _draw_title() -> void:
 	var h := _vh()
 	_label("NOT MY", Rect2(0, 132, W, 150), 176, YELLOW, 34)
 	_label("BAG", Rect2(0, 280, W, 150), 176, Color.WHITE, 34)
-	_draw_bag({"col": 0, "prev": -1, "signs": [S.STAR]}, Vector2(W * 0.5, lerpf(480.0, h - 240.0, 0.6) + sin(clock * 2.5) * 8.0), 1.15, sin(clock * 2.0) * 0.06)
+	var mid := (480.0 + _trip_button().position.y) * 0.5 + 14.0 if TRIP else lerpf(480.0, h - 240.0, 0.6)
+	_draw_bag({"col": 0, "prev": -1, "signs": [S.STAR]}, Vector2(W * 0.5, mid + (0.0 if still else sin(clock * 2.5) * 8.0)), 1.05 if TRIP else 1.15, 0.0 if still else sin(clock * 2.0) * 0.06)
+	if TRIP:
+		var face := _button(_trip_button(), Color.WHITE, false)
+		_draw_trip_bar(face.grow_individual(-16, -10, -16, -10), "%s / %s BAGS" % [_commas(trip.have()), _commas(trip.need())])
 	var b := _button(_play_button(), YELLOW, false)
 	_label("PLAY", b, 60, OUT, 0)
 	if world.enabled():
@@ -1624,6 +1911,80 @@ func _draw_title() -> void:
 	elif about_open:
 		draw_rect(Rect2(-position, get_viewport_rect().size), Color(OUT, 0.55))
 		_draw_about()
+	elif arrival > 0:
+		draw_rect(Rect2(-position, get_viewport_rect().size), Color(OUT, 0.55))
+		_draw_arrival()
+	elif passport_open:
+		draw_rect(Rect2(-position, get_viewport_rect().size), Color(OUT, 0.55))
+		_draw_passport()
+
+
+## The flight to the next city: the stamp of the last one, a plane on its way, the stamp to win.
+func _draw_trip_bar(r: Rect2, text: String) -> void:
+	var from: int = trip.city(trip.stop)
+	var to: int = trip.city(trip.stop + 1)
+	var small := r.size.y * 0.5
+	var big := r.size.y * 0.68
+	var part := clampf((trip.shown - trip.mark(trip.stop)) / trip.need(), 0.0, 1.0)
+	var x0 := r.position.x + small * 2.0 + 14.0
+	var x1 := r.end.x - big * 2.0 - 12.0
+	_label("NEXT: %s" % trip.CITIES[to].name, Rect2(x0, r.position.y + 2, (x1 - x0) * 0.58, 30), 28, OUT, 0, HORIZONTAL_ALIGNMENT_LEFT)
+	_label(text, Rect2(x0 + (x1 - x0) * 0.61, r.position.y + 2, (x1 - x0) * 0.39, 30), 28, Color("4B3C9E"), 0, HORIZONTAL_ALIGNMENT_RIGHT)
+	# The sky between the cities, yellow where the plane has been. It runs under both stamps.
+	var y := r.end.y - 18.0
+	var a := r.position.x + small
+	var b := r.end.x - big
+	draw_style_box(_box(Color("BFE9FF"), 15, 5), Rect2(a, y - 15, b - a, 30))
+	var at := lerpf(x0 + 16.0, x1 - 20.0, part)
+	draw_rect(Rect2(a, y - 10, at - a, 20), YELLOW)
+	draw_rect(Rect2(a, y - 8, at - a, 5), Color(1, 1, 1, 0.6))
+	var x := b - 8.0
+	while x > at + 44.0:        # the rest of the way, dashed from the far end so it never shifts
+		draw_line(Vector2(x - 12.0, y), Vector2(x, y), Color.WHITE, 5.0)
+		x -= 26.0
+	CityArt.stamp(self, from, Vector2(r.position.x + small, r.get_center().y), small, true, trip.gold(from))
+	# Nearly there: the next stamp gets excited.
+	var beat := 0.0 if still else maxf(part - 0.8, 0.0) * 5.0 * (0.5 - 0.5 * cos(clock * 6.0)) * 0.07
+	CityArt.stamp(self, to, Vector2(r.end.x - big, r.get_center().y), big, true, trip.stop >= trip.stops(), 0.0, 1.0 + beat)
+	CityArt.plane(self, Vector2(at, y - 2.0 + (0.0 if still else sin(clock * 3.0) * 2.0)), 0.82, -0.06)
+
+
+func _draw_arrival() -> void:
+	var r := _arrival_card()
+	var i: int = trip.city(arrival)
+	var first: bool = arrival <= trip.stops()
+	_draw_card(r, ("WELCOME TO %s!" if first else "BACK IN %s!") % trip.CITIES[i].name, Color("4B3C9E"))
+	# The stamp comes down like a real one.
+	var k := 1.0 if still else clampf((arrival_t - 0.15) / 0.22, 0.0, 1.0)
+	if k > 0.0:
+		CityArt.stamp(self, i, Vector2(r.get_center().x, r.position.y + 240), 112.0, true, not first, -0.14, 1.0 + (1.0 - k * k) * 1.2)
+	var extra: bool = Special.ON.get(i, false)
+	var bag := Special.make(i if extra else 0, 1, -1, [])
+	_draw_bag(bag, Vector2(r.get_center().x, r.position.y + 500), 0.56, 0.0, i)
+	_label(("WATCH FOR THE %s" % Special.NAMES[i] if extra else "NEW BACKGROUND AND BAG") if first else "YOU GOT THE GOLD STAMP", Rect2(r.position.x + 32, r.position.y + 608, r.size.x - 64, 44), 34, Color("4B3C9E"), 0)
+	_label("CONTINUE", _button(_arrival_button(), YELLOW, false), 48, OUT if arrival_t >= RETRY_DELAY else Color(OUT, 0.35), 0)
+
+
+func _draw_passport() -> void:
+	var r := _passport_card()
+	_draw_card(r, "PASSPORT", Color("4B3C9E"))
+	for i in trip.CITIES.size():
+		var q := _passport_cell(i)
+		var open: bool = trip.reached(i)
+		var used: bool = open and trip.place == i
+		draw_style_box(_box(YELLOW if used else (Color("EFEAFF") if open else Color("F4F2FA")), 24, 5 if used else 0), q)
+		var soon: bool = i == trip.stop + 1
+		CityArt.stamp(self, i, Vector2(q.position.x + 78, q.get_center().y), 62.0, open or soon, trip.gold(i), -0.1)
+		if soon:                # the next one shows through
+			draw_circle(Vector2(q.position.x + 78, q.get_center().y), 63.0, Color(0.96, 0.95, 0.98, 0.6), true, -1.0, true)
+		elif not open:
+			_label("?", Rect2(q.position.x + 38, q.get_center().y - 40, 80, 80), 64, Color("8C86A8"), 0)
+		var at := Rect2(q.position.x + 152, q.get_center().y - 38, q.size.x - 164, 40)
+		_label(trip.CITIES[i].name, at, 34, OUT if open else Color("6F688F"), 0, HORIZONTAL_ALIGNMENT_LEFT)
+		at.position.y += 42.0
+		at.size.y = 30.0
+		_label("IN USE" if used else ("TAP TO USE" if open else "%s TO GO" % _commas(trip.left_to(i))), at, 24, OUT if used else Color("6F688F"), 0, HORIZONTAL_ALIGNMENT_LEFT)
+	_label("CLOSE", _button(_passport_close(), YELLOW, false), 40, OUT, 0)
 
 
 func _draw_update_button() -> void:
@@ -1701,7 +2062,7 @@ func _draw_card(r: Rect2, title: String, col: Color) -> void:
 	draw_style_box(_box(OUT, 36, 0), Rect2(r.position + Vector2(0, 10), r.size))
 	draw_style_box(_box(Color.WHITE, 36, 8), r)
 	draw_style_box(_head_box(col), Rect2(r.position + Vector2(8, 8), Vector2(r.size.x - 16, 96)))
-	_label(title, Rect2(r.position.x, r.position.y + 8, r.size.x, 96), 54, Color.WHITE, 0)
+	_label(title, Rect2(r.position.x + 32, r.position.y + 8, r.size.x - 64, 96), 54, Color.WHITE, 0)
 
 
 func _draw_result() -> void:
@@ -1715,7 +2076,12 @@ func _draw_result() -> void:
 	if show_rank:
 		_label(world.rank_line(), Rect2(r.position.x + 32, r.position.y + 334, r.size.x - 64, 40), 32, Color("4B3C9E"), 0)
 	var half := (r.size.x - 64.0 - 16.0) * 0.5
-	for i in 2:
+	if TRIP:
+		var bar := Rect2(r.position.x + 32, r.end.y - 332 - (REFILL_H if offer else 0.0), r.size.x - 64, 74)
+		_draw_trip_bar(bar, "%s / %s" % [_commas(trip.have()), _commas(trip.need())])     # like the title: how far, not how many more
+		if right > 0:
+			_label("+%d BAG%s THIS RUN" % [right, "" if right == 1 else "S"], Rect2(bar.position.x, bar.position.y - 42, bar.size.x, 34), 30, Color("4B3C9E"), 0)
+	for i in 0 if TRIP else 2:
 		var q := Rect2(r.position.x + 32 + i * (half + 16), r.end.y - 328 - (REFILL_H if offer else 0.0), half, 64)
 		draw_style_box(_box(Color("EFEAFF"), 16, 0), q)
 		var n: int = done if i == 0 else rule_count + 1
@@ -1860,25 +2226,44 @@ func _switch_col(on: bool) -> Color:
 
 # ---------- bags and signs ----------
 
-func _draw_bag(b: Dictionary, at: Vector2, s: float, rot: float) -> void:
+func _draw_bag(b: Dictionary, at: Vector2, s: float, rot: float, from := -1) -> void:
+	var look := CityArt.bag(city if from < 0 else from)
+	var whole := b              # with everything the player may not see yet
+	var kind := Special.kind_of(b)
+	var size := Vector2(s * Special.width(b), s)
+	if kind > 0:
+		at.x += b.shift * s
+		draw_set_transform(at, rot, size)
+		Special.back(self, b, 0.0 if still else clock)
+		b = Special.face(b)
 	var asleep: bool = S.SLEEP in b.signs
-	draw_set_transform(at, rot + (PI if S.FLIP in b.signs else 0.0), Vector2(s, s))
-	var col: Color = BAG_COLS[b.col]
+	draw_set_transform(at, rot + (PI if S.FLIP in b.signs else 0.0), size)
+	var col: Color = b.get("paint", BAG_COLS[b.col])
 	var dark: Color = BAG_DARK[b.col]
 	# Handle.
 	var handle := PackedVector2Array([Vector2(-56, -110), Vector2(-56, -158), Vector2(-40, -174), Vector2(40, -174), Vector2(56, -158), Vector2(56, -110)])
 	draw_polyline(handle, OUT, 30.0, true)
-	draw_polyline(handle, Color("FFC53D"), 13.0, true)
+	draw_polyline(handle, look.handle, 13.0, true)
 	for x in [-118.0, 76.0]:
-		draw_style_box(_box(Color("57527F"), 10), Rect2(x, 108, 42, 34))
+		draw_style_box(_box(look.wheel, 10), Rect2(x, 108, 42, 34))
 	draw_style_box(_box(col, 42, 9), Rect2(-160, -124, 320, 248))
-	_pattern(b.col, Vector2.ZERO, Vector2(98, 112), 4, 3)
-	for x in [-128.0, 96.0]:
-		draw_style_box(_box(dark, 2, 5), Rect2(x, -119, 32, 238))
-		draw_style_box(_box(YELLOW, 7, 5), Rect2(x - 8, -16, 48, 32))
+	if kind > 0:
+		Special.stain(self, whole)
+	if not b.has("blank") and not b.has("bare"):
+		_pattern(b.col, Vector2.ZERO, Vector2(98, 112), 4, 3, b.get("ink", Color(BAG_DARK[b.col], 0.5)))
+	for x in [] if b.has("blank") else [-128.0, 96.0]:
+		draw_style_box(_box(look.strap if look.strap else dark, 2, 5), Rect2(x, -119, 32, 238))
+		if look.has("checks"):      # like a taxi
+			for i in 12:
+				draw_rect(Rect2(x + (5 if i % 2 else 16), -114 + i * 19.0, 11, 19), OUT)
+		draw_style_box(_box(look.buckle, 22 if look.round else 7, 5), Rect2(x - 8, -24, 48, 48) if look.round else Rect2(x - 8, -16, 48, 32))
 	draw_style_box(_box(Color(1, 1, 1, 0.35), 9, 0), Rect2(-78, -106, 150, 18))
 	# Face.
-	if asleep:
+	if kind > 0:
+		Special.wear(self, whole)
+	if b.has("blank"):
+		pass
+	elif asleep:
 		for x in [-38.0, 38.0]:
 			draw_arc(Vector2(x, -26), 18.0, 0.25, PI - 0.25, 12, OUT, 8.0, true)
 		draw_circle(Vector2(0, 34), 13.0, OUT, true, -1.0, true)
@@ -1906,6 +2291,9 @@ func _draw_bag(b: Dictionary, at: Vector2, s: float, rot: float) -> void:
 				_shades(Vector2(0, -22), 1.25)
 			S.HAT:
 				_hat(Vector2(-114, -120), 1.0)
+	if kind > 0:
+		draw_set_transform(at, rot, size)
+		Special.front(self, whole, 0.0 if still else clock)
 	draw_set_transform(Vector2.ZERO)
 	if asleep:
 		# Drawn upright so the sign reads clearly from far away.
@@ -1918,8 +2306,7 @@ func _draw_bag(b: Dictionary, at: Vector2, s: float, rot: float) -> void:
 
 
 ## Red bags have stripes and blue bags have spots, so colour is never the only clue.
-func _pattern(col: int, c: Vector2, half: Vector2, rows: int, cols: int) -> void:
-	var ink := Color(BAG_DARK[col], 0.5)
+func _pattern(col: int, c: Vector2, half: Vector2, rows: int, cols: int, ink := Color(BAG_DARK[col], 0.5)) -> void:
 	var step := half.y * 2.0 / rows
 	for i in rows:
 		var y := c.y - half.y + step * (i + 0.5)
@@ -2023,12 +2410,12 @@ func _button(r: Rect2, col: Color, down: bool) -> Rect2:
 
 
 ## Arrow pointing left or right, centred on c.
-func _arrow(c: Vector2, side: int, s: float, col: Color, outlined: bool) -> void:
+func _arrow(c: Vector2, side: int, s: float, col: Color, outlined: bool, thick := 0.4, head := 0.8) -> void:
 	for pass_i in ([0, 1] if outlined else [1]):
-		var w := s * 0.76 if pass_i == 0 else s * 0.4
+		var w := s * 0.76 if pass_i == 0 else s * thick
 		var k := OUT if pass_i == 0 else col
 		var tip := c + Vector2(side * s, 0)
-		for seg in [[c - Vector2(side * s, 0), tip], [tip, tip + Vector2(-side * s * 0.8, -s * 0.8)], [tip, tip + Vector2(-side * s * 0.8, s * 0.8)]]:
+		for seg in [[c - Vector2(side * s, 0), tip], [tip, tip + Vector2(-side, -1.0) * s * head], [tip, tip + Vector2(-side, 1.0) * s * head]]:
 			draw_line(seg[0], seg[1], k, w, true)
 			draw_circle(seg[0], w * 0.5, k, true, -1.0, true)
 			draw_circle(seg[1], w * 0.5, k, true, -1.0, true)
