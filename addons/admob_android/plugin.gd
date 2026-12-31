@@ -3,8 +3,8 @@ extends EditorPlugin
 ## Only adds the ads libraries to the Android build. The game talks to them in ads.gd.
 ## The .aar files come from github.com/poingstudios/godot-admob-plugin 5.1.0, template for Godot 4.7.2.
 
-## The game's ID in AdMob. This one is Google's test app; it belongs with the test ad units in ads.gd.
-const APP_ID := "ca-app-pub-3940256099942544~3347511713"
+## The game's ID in AdMob; it belongs with the ad units in ads.gd. Google's test app: ca-app-pub-3940256099942544~3347511713
+const APP_ID := "ca-app-pub-7034788807201169~2799595014"
 
 var _export := AndroidLibrary.new()
 

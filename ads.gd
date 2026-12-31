@@ -13,8 +13,9 @@ enum Ad { NONE, LOADING, READY, SHOWING }
 
 ## True = Google's test ads: safe to tap, pay nothing. For real ads, change this, UNITS and the
 ## app ID in addons/admob_android/plugin.gd together. Never tap your own real ads.
-const TEST := true
-const UNITS := ["ca-app-pub-3940256099942544/5224354917", "ca-app-pub-3940256099942544/1033173712"]
+const TEST := false
+const UNITS := ["ca-app-pub-7034788807201169/1381883208", "ca-app-pub-7034788807201169/5351193008"]     # rewarded "Refill lives", full-screen "Between runs"
+## Google's test units, for going back to test ads: "ca-app-pub-3940256099942544/5224354917", "ca-app-pub-3940256099942544/1033173712"
 const RATING := "G"             # only ads that suit everyone
 
 const PLUGINS := ["PoingGodotAdMobRewardedAd", "PoingGodotAdMobInterstitialAd"]
